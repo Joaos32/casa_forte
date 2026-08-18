@@ -1,0 +1,7 @@
+{
+  "app": "node --enable-source-maps dist/bin/casa-forte-infra.js",
+  "context": {
+    "stage": "dev",
+    "allowedOrigins": ["*"]
+  }
+}

@@ -1,0 +1,30 @@
+{
+  "name": "@casa-forte/itinerary-service",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "local:start": "node dist/local-server.js",
+    "local:dev": "npm run build && node dist/local-server.js",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@aws-sdk/client-cognito-identity-provider": "^3.1062.0",
+    "@aws-sdk/client-dynamodb": "^3.1062.0",
+    "@aws-sdk/client-s3": "^3.1062.0",
+    "@aws-sdk/lib-dynamodb": "^3.1062.0",
+    "@aws-sdk/s3-request-presigner": "^3.1062.0",
+    "aws-jwt-verify": "^4.0.1",
+    "ulid": "^2.3.0",
+    "zod": "^3.23.8"
+  },
+  "devDependencies": {
+    "@types/aws-lambda": "^8.10.138",
+    "@types/node": "^20.12.12",
+    "esbuild": "^0.28.0",
+    "typescript": "^5.4.5",
+    "vitest": "^4.1.7"
+  }
+}

@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+jobs:
+  validate:
+    name: Validate project
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install backend dependencies
+        run: npm ci
+        working-directory: backend/itinerary-service
+
+      - name: Install infra dependencies
+        run: npm ci
+        working-directory: infra
+
+      - name: Install mobile dependencies
+        run: npm ci
+        working-directory: mobile
+
+      - name: Typecheck backend
+        run: npm run typecheck
+        working-directory: backend/itinerary-service
+
+      - name: Test backend
+        run: npm test
+        working-directory: backend/itinerary-service
+
+      - name: Build backend
+        run: npm run build
+        working-directory: backend/itinerary-service
+
+      - name: Typecheck infra
+        run: npm run typecheck
+        working-directory: infra
+
+      - name: Test infra
+        run: npm test
+        working-directory: infra
+
+      - name: Build infra
+        run: npm run build
+        working-directory: infra
+
+      - name: Synth infra
+        run: npm run synth
+        working-directory: infra
+
+      - name: Typecheck mobile
+        run: npm run typecheck
+        working-directory: mobile
+
+      - name: Test mobile
+        run: npm test
+        working-directory: mobile

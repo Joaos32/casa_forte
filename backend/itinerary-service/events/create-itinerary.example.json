@@ -1,0 +1,23 @@
+{
+  "version": "2.0",
+  "routeKey": "POST /trips/{tripId}/itineraries",
+  "rawPath": "/trips/t_001/itineraries",
+  "headers": {
+    "authorization": "Bearer <cognito-access-token>"
+  },
+  "pathParameters": {
+    "tripId": "t_001"
+  },
+  "requestContext": {
+    "requestId": "local-request",
+    "http": {
+      "method": "POST",
+      "path": "/trips/t_001/itineraries",
+      "protocol": "HTTP/1.1",
+      "sourceIp": "127.0.0.1",
+      "userAgent": "local"
+    }
+  },
+  "body": "{\"title\":\"Roteiro Paris premium\",\"days\":[{\"date\":\"2026-09-11\",\"summary\":\"Chegada e ambientacao\",\"activities\":[{\"time\":\"10:30\",\"title\":\"Transfer para o hotel\",\"type\":\"TRANSFER\",\"location\":{\"name\":\"Charles de Gaulle Airport\",\"placeId\":\"example\"}},{\"time\":\"15:00\",\"title\":\"Check-in no hotel\",\"type\":\"HOTEL\",\"location\":{\"name\":\"Hotel em Paris\"}}]}],\"documentIds\":[\"doc_001\"]}",
+  "isBase64Encoded": false
+}

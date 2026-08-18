@@ -1,0 +1,64 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  * {
+    box-sizing: border-box;
+  }
+
+  body {
+    @apply bg-beige text-ink antialiased;
+    font-family: "Inter", ui-sans-serif, system-ui, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  ::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  ::-webkit-scrollbar-thumb {
+    @apply bg-gold/40 rounded-full;
+  }
+}
+
+@layer components {
+  .card {
+    @apply bg-porcelain border border-line rounded-2xl shadow-card;
+  }
+
+  .surface {
+    @apply bg-white/75 border border-line rounded-2xl shadow-soft backdrop-blur;
+  }
+
+  .label-row {
+    @apply text-[10px] font-extrabold uppercase tracking-wide text-muted;
+  }
+
+  .value-row {
+    @apply text-sm font-bold text-ink mt-0.5;
+  }
+
+  .btn-primary {
+    @apply bg-burgundy text-white font-extrabold rounded-xl px-5 py-3 text-sm
+           hover:bg-wine transition-colors active:scale-[0.98];
+  }
+
+  .btn-secondary {
+    @apply bg-cream text-burgundy font-extrabold rounded-xl px-5 py-3 text-sm
+           border border-line hover:bg-beige transition-colors;
+  }
+
+  .status-badge {
+    @apply inline-flex items-center gap-1 text-[11px] font-extrabold px-2.5 py-1 rounded-full;
+  }
+
+  .icon-tile {
+    @apply inline-flex h-10 w-10 items-center justify-center rounded-xl border border-line bg-white/75 text-burgundy;
+  }
+}

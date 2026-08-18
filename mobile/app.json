@@ -1,0 +1,45 @@
+{
+  "expo": {
+    "name": "Casa Forte Travel",
+    "slug": "casa-forte-travel",
+    "version": "0.1.0",
+    "orientation": "portrait",
+    "icon": "./assets/icon.png",
+    "scheme": "casafortetravel",
+    "platforms": [
+      "ios",
+      "android"
+    ],
+    "runtimeVersion": {
+      "policy": "appVersion"
+    },
+    "updates": {
+      "enabled": true,
+      "checkAutomatically": "ON_LOAD",
+      "fallbackToCacheTimeout": 0,
+      "url": "https://u.expo.dev/df5d087e-1f7c-4257-89a4-9ca3975cc552"
+    },
+    "splash": {
+      "image": "./assets/splash-icon.png",
+      "resizeMode": "contain",
+      "backgroundColor": "#ffffff"
+    },
+    "ios": {
+      "bundleIdentifier": "br.com.casaforteturismo.travel",
+      "supportsTablet": true
+    },
+    "android": {
+      "package": "br.com.casaforteturismo.travel",
+      "versionCode": 4,
+      "adaptiveIcon": {
+        "foregroundImage": "./assets/adaptive-icon.png",
+        "backgroundColor": "#ffffff"
+      }
+    },
+    "extra": {
+      "eas": {
+        "projectId": "df5d087e-1f7c-4257-89a4-9ca3975cc552"
+      }
+    }
+  }
+}
