@@ -8,10 +8,75 @@ import { config } from "../shared/config.js";
 import { errorResponse, HttpError, ok } from "../shared/http.js";
 
 const querySchema = z.object({
-  limit: z.coerce.number().int().min(1).max(50).default(20)
+  limit: z.coerce.number().int().min(1).max(50).default(20),
+  nextToken: z.string().min(1).max(4096).optional()
 });
 
-const queryClientTrips = async (userId: string, limit: number): Promise<Trip[]> => {
+type CursorScope = "ADMIN" | "SELLER" | "CLIENT";
+type DynamoKey = Record<string, unknown>;
+
+const decodeCursor = (token: string | undefined, userId: string, scope: CursorScope) => {
+  if (!token) {
+    return undefined;
+  }
+
+  try {
+    const parsed = JSON.parse(Buffer.from(token, "base64url").toString("utf8")) as {
+      userId?: unknown;
+      scope?: unknown;
+      key?: unknown;
+    };
+
+    if (
+      parsed.userId !== userId ||
+      parsed.scope !== scope ||
+      typeof parsed.key !== "object" ||
+      parsed.key === null ||
+      Array.isArray(parsed.key)
+    ) {
+      throw new Error("Invalid cursor scope");
+    }
+
+    const key = parsed.key as DynamoKey;
+
+    if (typeof key.PK !== "string" || typeof key.SK !== "string") {
+      throw new Error("Invalid cursor key");
+    }
+
+    if (
+      scope === "CLIENT" &&
+      (key.GSI1PK !== `USER#${userId}` ||
+        typeof key.GSI1SK !== "string" ||
+        !key.GSI1SK.startsWith("TRIP#"))
+    ) {
+      throw new Error("Invalid client cursor partition");
+    }
+
+    if (
+      scope === "SELLER" &&
+      (key.GSI2PK !== `SELLER#${userId}` ||
+        typeof key.GSI2SK !== "string" ||
+        !key.GSI2SK.startsWith("TRIP#"))
+    ) {
+      throw new Error("Invalid seller cursor partition");
+    }
+
+    return key;
+  } catch {
+    throw new HttpError(400, "Invalid nextToken");
+  }
+};
+
+const encodeCursor = (key: DynamoKey | undefined, userId: string, scope: CursorScope) =>
+  key
+    ? Buffer.from(JSON.stringify({ userId, scope, key }), "utf8").toString("base64url")
+    : undefined;
+
+const queryClientTrips = async (
+  userId: string,
+  limit: number,
+  exclusiveStartKey?: DynamoKey
+) => {
   const result = await dynamo.send(
     new QueryCommand({
       TableName: config.tableName,
@@ -23,14 +88,15 @@ const queryClientTrips = async (userId: string, limit: number): Promise<Trip[]> 
         ":tripPrefix": "TRIP#",
         ":tripEntity": "Trip"
       },
-      Limit: limit
+      Limit: limit,
+      ExclusiveStartKey: exclusiveStartKey
     })
   );
 
-  return (result.Items ?? []) as Trip[];
+  return { trips: (result.Items ?? []) as Trip[], lastEvaluatedKey: result.LastEvaluatedKey };
 };
 
-const querySellerTrips = async (userId: string, limit: number): Promise<Trip[]> => {
+const querySellerTrips = async (userId: string, limit: number, exclusiveStartKey?: DynamoKey) => {
   const result = await dynamo.send(
     new QueryCommand({
       TableName: config.tableName,
@@ -41,14 +107,15 @@ const querySellerTrips = async (userId: string, limit: number): Promise<Trip[]> 
         ":sellerPk": `SELLER#${userId}`,
         ":tripEntity": "Trip"
       },
-      Limit: limit
+      Limit: limit,
+      ExclusiveStartKey: exclusiveStartKey
     })
   );
 
-  return (result.Items ?? []) as Trip[];
+  return { trips: (result.Items ?? []) as Trip[], lastEvaluatedKey: result.LastEvaluatedKey };
 };
 
-const scanAdminTrips = async (limit: number): Promise<Trip[]> => {
+const scanAdminTrips = async (limit: number, exclusiveStartKey?: DynamoKey) => {
   const result = await dynamo.send(
     new ScanCommand({
       TableName: config.tableName,
@@ -57,11 +124,12 @@ const scanAdminTrips = async (limit: number): Promise<Trip[]> => {
         ":tripEntity": "Trip",
         ":meta": "META"
       },
-      Limit: limit
+      Limit: limit,
+      ExclusiveStartKey: exclusiveStartKey
     })
   );
 
-  return (result.Items ?? []) as Trip[];
+  return { trips: (result.Items ?? []) as Trip[], lastEvaluatedKey: result.LastEvaluatedKey };
 };
 
 export const handler = async (event: APIGatewayProxyEventV2) => {
@@ -72,18 +140,39 @@ export const handler = async (event: APIGatewayProxyEventV2) => {
     const query = querySchema.parse(event.queryStringParameters ?? {});
 
     if (hasRole(user, "ADMIN")) {
-      const trips = await scanAdminTrips(query.limit);
-      return ok({ trips: trips.map(toTripDto) }, requestId);
+      const cursor = decodeCursor(query.nextToken, user.userId, "ADMIN");
+      const result = await scanAdminTrips(query.limit, cursor);
+      return ok(
+        {
+          trips: result.trips.map(toTripDto),
+          nextToken: encodeCursor(result.lastEvaluatedKey, user.userId, "ADMIN")
+        },
+        requestId
+      );
     }
 
     if (hasRole(user, "SELLER")) {
-      const trips = await querySellerTrips(user.userId, query.limit);
-      return ok({ trips: trips.map(toTripDto) }, requestId);
+      const cursor = decodeCursor(query.nextToken, user.userId, "SELLER");
+      const result = await querySellerTrips(user.userId, query.limit, cursor);
+      return ok(
+        {
+          trips: result.trips.map(toTripDto),
+          nextToken: encodeCursor(result.lastEvaluatedKey, user.userId, "SELLER")
+        },
+        requestId
+      );
     }
 
     if (hasRole(user, "CLIENT")) {
-      const trips = await queryClientTrips(user.userId, query.limit);
-      return ok({ trips: trips.map(toTripDto) }, requestId);
+      const cursor = decodeCursor(query.nextToken, user.userId, "CLIENT");
+      const result = await queryClientTrips(user.userId, query.limit, cursor);
+      return ok(
+        {
+          trips: result.trips.map(toTripDto),
+          nextToken: encodeCursor(result.lastEvaluatedKey, user.userId, "CLIENT")
+        },
+        requestId
+      );
     }
 
     throw new HttpError(403, "User does not have a supported role");

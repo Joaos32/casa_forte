@@ -36,6 +36,36 @@ const synthTemplate = (
 const templateCache = new Map<string, Template>();
 
 describe("CasaForteTravelStack", () => {
+  it("exposes token activation publicly while protecting invitation resends", () => {
+    const template = synthTemplate();
+    template.hasResourceProperties("AWS::ApiGatewayV2::Route", {
+      RouteKey: "POST /auth/activate", AuthorizationType: "NONE"
+    });
+    template.hasResourceProperties("AWS::ApiGatewayV2::Route", {
+      RouteKey: "POST /users/{userId}/activation-email", AuthorizationType: "JWT"
+    });
+    template.hasResourceProperties("AWS::ApiGatewayV2::Stage", {
+      RouteSettings: { "POST /auth/activate": { ThrottlingBurstLimit: 10, ThrottlingRateLimit: 5 } }
+    });
+    template.hasResourceProperties("AWS::Lambda::Function", {
+      FunctionName: "casa-forte-create-user-dev", Timeout: 45,
+      Environment: { Variables: Match.objectLike({ NODE_ENV: "production" }) }
+    });
+  });
+
+  it("references SMTP credentials through a secret and rejects insecure activation origins", () => {
+    const smtpArn = "arn:aws:secretsmanager:us-east-1:111111111111:secret:smtp-config-abcdef";
+    const template = synthTemplate("dev", ["https://portal.example.test"], {
+      clientActivationBaseUrl: "https://portal.example.test", smtpConfigSecretArn: smtpArn
+    });
+    template.hasResourceProperties("AWS::Lambda::Function", {
+      FunctionName: "casa-forte-resend-client-activation-dev",
+      Environment: { Variables: Match.objectLike({ CLIENT_ACTIVATION_BASE_URL: "https://portal.example.test", SMTP_CONFIG_SECRET_ID: smtpArn }) }
+    });
+    expect(() => synthTemplate("dev", ["*"], { clientActivationBaseUrl: "http://localhost:3333" })).toThrow(/HTTPS/);
+    expect(JSON.stringify(template.toJSON())).not.toContain("SMTP_PASSWORD");
+  });
+
   it("creates the single-table DynamoDB model with expected keys and GSIs", () => {
     const template = synthTemplate();
 
@@ -141,7 +171,7 @@ describe("CasaForteTravelStack", () => {
     const template = synthTemplate("dev", ["*"], {
       seedTestUser: true,
       testUserEmail: "cliente.teste@example.com",
-      testUserPassword: "CasaForte#2026"
+      testUserPassword: "InfraFixture#2026"
     });
     const synthesized = JSON.stringify(template.toJSON());
 
@@ -189,7 +219,7 @@ describe("CasaForteTravelStack", () => {
       synthTemplate("prod", ["https://admin.example.com"], {
         seedTestUser: true,
         testUserEmail: "cliente.teste@example.com",
-        testUserPassword: "CasaForte#2026"
+        testUserPassword: "InfraFixture#2026"
       })
     ).toThrow("Test user seeding is only allowed outside production.");
   });
@@ -199,7 +229,7 @@ describe("CasaForteTravelStack", () => {
 
     template.hasResourceProperties("AWS::Lambda::Function", {
       FunctionName: "casa-forte-create-itinerary-dev",
-      Runtime: "nodejs20.x",
+      Runtime: "nodejs24.x",
       Architectures: ["arm64"],
       Environment: {
         Variables: {
@@ -217,9 +247,11 @@ describe("CasaForteTravelStack", () => {
 
     for (const routeKey of [
       "GET /trips",
+      "GET /users",
       "GET /trips/{tripId}/documents",
       "POST /trips/{tripId}/documents/upload-url",
       "POST /trips/{tripId}/documents/{documentId}/download-url",
+      "POST /trips/{tripId}/documents/{documentId}/status",
       "DELETE /trips/{tripId}/documents/{documentId}",
       "GET /integrations/flights/{flightNumber}/status",
       "GET /integrations/airports",
@@ -232,6 +264,23 @@ describe("CasaForteTravelStack", () => {
     }
   });
 
+  it("grants the user listing Lambda read access to Cognito groups", () => {
+    const template = synthTemplate();
+
+    template.hasResourceProperties("AWS::Lambda::Function", {
+      FunctionName: "casa-forte-list-users-dev"
+    });
+    template.hasResourceProperties("AWS::IAM::Policy", {
+      PolicyDocument: {
+        Statement: Match.arrayWith([
+          Match.objectLike({
+            Action: "cognito-idp:ListUsersInGroup"
+          })
+        ])
+      }
+    });
+  });
+
   it("creates the FlightAware secret and flight status Lambda", () => {
     const template = synthTemplate();
 
@@ -241,7 +290,7 @@ describe("CasaForteTravelStack", () => {
 
     template.hasResourceProperties("AWS::Lambda::Function", {
       FunctionName: "casa-forte-get-flight-status-dev",
-      Runtime: "nodejs20.x",
+      Runtime: "nodejs24.x",
       Environment: {
         Variables: Match.objectLike({
           FLIGHTAWARE_API_KEY_SECRET_ID: Match.anyValue(),
@@ -268,7 +317,7 @@ describe("CasaForteTravelStack", () => {
     ]) {
       template.hasResourceProperties("AWS::Lambda::Function", {
         FunctionName: functionName,
-        Runtime: "nodejs20.x",
+        Runtime: "nodejs24.x",
         Environment: {
           Variables: Match.objectLike({
             SKYSCANNER_API_KEY_SECRET_ID: Match.anyValue(),
@@ -290,6 +339,39 @@ describe("CasaForteTravelStack", () => {
       CorsConfiguration: {
         AllowMethods: ["OPTIONS", "GET", "POST", "DELETE"],
         AllowHeaders: ["authorization", "content-type", "x-amz-date", "x-amz-security-token"]
+      }
+    });
+  });
+
+  it("configures document upload review and S3 POST support", () => {
+    const app = new cdk.App();
+    const stack = new CasaForteTravelStack(app, "CasaForteTravel-review", {
+      stage: "dev",
+      allowedOrigins: ["https://portal.example.com"],
+      requireDocumentReview: true,
+      env: {
+        account: "111111111111",
+        region: "us-east-1"
+      }
+    });
+    const template = Template.fromStack(stack);
+
+    template.hasResourceProperties("AWS::Lambda::Function", {
+      FunctionName: "casa-forte-update-document-status-dev",
+      Environment: {
+        Variables: Match.objectLike({
+          REQUIRE_DOCUMENT_REVIEW: "true"
+        })
+      }
+    });
+
+    template.hasResourceProperties("AWS::S3::Bucket", {
+      CorsConfiguration: {
+        CorsRules: Match.arrayWith([
+          Match.objectLike({
+            AllowedMethods: Match.arrayWith(["POST"])
+          })
+        ])
       }
     });
   });

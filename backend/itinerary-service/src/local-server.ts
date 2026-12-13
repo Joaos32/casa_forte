@@ -1,8 +1,28 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { mkdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { createReadStream, existsSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { createHash, pbkdf2Sync, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { isIP } from "node:net";
+import { pathToFileURL } from "node:url";
+import { z } from "zod";
+import {
+  parseTravelDetails,
+  travelDocumentTypeSchema,
+  type FlightSegment,
+  type TravelDocumentType
+} from "./domain/travelDetails.js";
+import { touristDestinationsSchema, type TouristDestination } from "./domain/touristDestinations.js";
+import {
+  decodeLocalUserCursor,
+  encodeLocalUserCursor,
+  parseUserListQuery
+} from "./domain/userListing.js";
+import {
+  activationUrl, createActivationToken, hashActivationToken, invalidActivationMessage,
+  parseClientActivation, parseClientInvitation
+} from "./domain/clientActivation.js";
+import { assertActivationEmailConfigured, sendActivationEmail } from "./services/activationEmail.js";
 
 type Role = "CLIENT" | "SELLER" | "ADMIN";
 type Mode = "client" | "seller" | "admin";
@@ -15,14 +35,17 @@ type LocalUser = {
   role: Role;
   username: string;
   email: string;
-  passwordHash: string;
-  passwordSalt: string;
+  passwordHash?: string;
+  passwordSalt?: string;
+  passwordSetupRequired?: boolean;
+  activationTokenHash?: string;
+  activationExpiresAt?: number;
   active: boolean;
   createdAt: string;
 };
 
 type LocalSession = {
-  token: string;
+  tokenHash: string;
   userId: string;
   expiresAt: number;
 };
@@ -31,6 +54,7 @@ type LocalTrip = {
   tripId: string;
   title: string;
   destination: string;
+  touristDestinations?: TouristDestination[];
   destinationImageKey?: string;
   imageKey?: string;
   imageUrl?: string;
@@ -42,11 +66,35 @@ type LocalTrip = {
   seat?: string;
   boardingGate?: string;
   flightStatus?: string;
+  flightLocator?: string;
+  flightSegments?: FlightSegment[];
+  carryOnBaggage?: string;
+  checkedBaggage?: string;
   roomNumber?: string;
   floor?: string;
   hotelName?: string;
   checkInDate?: string;
   checkOutDate?: string;
+  hotelAddress?: string;
+  hotelPhone?: string;
+  hotelReservationCode?: string;
+  hotelRoomType?: string;
+  hotelRoomCount?: string;
+  checkInTime?: string;
+  checkOutTime?: string;
+  insuranceProvider?: string;
+  insurancePlan?: string;
+  insuranceStartDate?: string;
+  insuranceEndDate?: string;
+  insuranceEmergencyPhone?: string;
+  insuranceCoverageSummary?: string;
+  transferProvider?: string;
+  transferDate?: string;
+  transferTime?: string;
+  transferPickupLocation?: string;
+  transferDropoffLocation?: string;
+  transferContact?: string;
+  transferReference?: string;
   startDate: string;
   endDate: string;
   status: TripStatus;
@@ -84,6 +132,42 @@ type LocalDownload = {
   expiresAt: number;
 };
 
+type LocalItineraryDocumentRef = {
+  documentId: string;
+  fileName: string;
+  s3Bucket: string;
+  s3Key: string;
+  contentType: string;
+};
+
+type LocalItinerary = {
+  itineraryId: string;
+  tripId: string;
+  title: string;
+  days: Array<{
+    date: string;
+    summary?: string;
+    activities: Array<{
+      time?: string;
+      title: string;
+      type: string;
+      location?: {
+        name: string;
+        address?: string;
+        lat?: number;
+        lng?: number;
+        placeId?: string;
+      };
+      notes?: string;
+    }>;
+  }>;
+  documentRefs: LocalItineraryDocumentRef[];
+  createdByUserId: string;
+  status: "ACTIVE";
+  createdAt: string;
+  updatedAt: string;
+};
+
 type LocalDb = {
   users: LocalUser[];
   sessions: LocalSession[];
@@ -91,6 +175,7 @@ type LocalDb = {
   documents: LocalDocument[];
   uploads: LocalUpload[];
   downloads: LocalDownload[];
+  itineraries: LocalItinerary[];
 };
 
 type AuthenticatedRequest = {
@@ -99,12 +184,146 @@ type AuthenticatedRequest = {
 };
 
 const port = Number(process.env.LOCAL_API_PORT ?? 3333);
+const host = process.env.LOCAL_API_HOST ?? "127.0.0.1";
 const dataDir = resolve(process.env.LOCAL_DATA_DIR ?? join(process.cwd(), "..", "local-data"));
 const dbPath = join(dataDir, "db.json");
 const uploadsDir = join(dataDir, "uploads");
 const webDistDir = resolve(process.env.LOCAL_WEB_DIR ?? join(process.cwd(), "..", "..", "web", "dist"));
 const sessionTtlMs = 7 * 24 * 60 * 60 * 1000;
 const transientTokenTtlMs = 10 * 60 * 1000;
+const jsonBodyMaxBytes = 1024 * 1024;
+const pdfUploadMaxBytes = 25 * 1024 * 1024;
+const loginWindowMs = 15 * 60 * 1000;
+const loginMaxFailures = 5;
+const loginFailures = new Map<string, { count: number; windowStartedAt: number; blockedUntil: number }>();
+const activationAttempts = new Map<string, { count: number; windowStartedAt: number }>();
+const activationResends = new Map<string, number>();
+const bootstrapAdminEmail = process.env.LOCAL_BOOTSTRAP_ADMIN_EMAIL?.trim().toLowerCase();
+const bootstrapAdminPassword = process.env.LOCAL_BOOTSTRAP_ADMIN_PASSWORD;
+const bootstrapAdminName = process.env.LOCAL_BOOTSTRAP_ADMIN_NAME?.trim() || "Administrador local";
+const requireDocumentReview = process.env.LOCAL_REQUIRE_DOCUMENT_REVIEW === "true";
+const legacyDemoEmails = new Set([
+  "maria.silva@email.com",
+  "cliente.teste@example.com",
+  "george.lira@casaforteturismo.com.br",
+  "vendedor@casaforteturismo.com.br"
+]);
+const legacyDemoUserIds = new Set(["c1", "demo-client-test-web", "admin-george", "seller-casa-forte"]);
+
+const bootstrapPasswordPattern = /^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[^A-Za-z0-9]).{12,}$/;
+const maxPdfSizeBytes = 25 * 1024 * 1024;
+const mutableTripStatuses: TripStatus[] = ["DRAFT", "CONFIRMED", "IN_PROGRESS"];
+
+const createItinerarySchema = z.object({
+  title: z.string().min(3).max(120),
+  days: z.array(z.object({
+    date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    summary: z.string().max(500).optional(),
+    activities: z.array(z.object({
+      time: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/).optional(),
+      title: z.string().min(1).max(160),
+      type: z.enum(["FLIGHT", "HOTEL", "TRANSFER", "TOUR", "RESTAURANT", "FREE_TIME", "DOCUMENT", "OTHER"]),
+      location: z.object({
+        name: z.string().min(1).max(160),
+        address: z.string().max(300).optional(),
+        lat: z.number().min(-90).max(90).optional(),
+        lng: z.number().min(-180).max(180).optional(),
+        placeId: z.string().max(160).optional()
+      }).optional(),
+      notes: z.string().max(1200).optional()
+    })).min(1).max(30)
+  })).min(1).max(45),
+  documentIds: z.array(z.string().min(3).max(80)).max(25).default([]).refine(
+    (documentIds) => new Set(documentIds).size === documentIds.length,
+    "documentIds must be unique"
+  )
+});
+
+const createDocumentUploadSchema = z.object({
+  fileName: z.string().min(1).max(180),
+  documentType: z.enum(["FLIGHT", "HOTEL", "TRANSFER", "INSURANCE", "ITINERARY", "CRUISE", "TICKET", "OTHER"]).default("OTHER"),
+  contentType: z.literal("application/pdf"),
+  sizeBytes: z.number().int().min(1).max(maxPdfSizeBytes),
+  status: z.enum(["PENDING_UPLOAD", "AVAILABLE"]).default("PENDING_UPLOAD")
+});
+
+const updateDocumentStatusSchema = z.object({
+  status: z.enum(["AVAILABLE", "ARCHIVED"])
+});
+
+const updateTripTravelDetailsSchema = z.object({
+  documentType: travelDocumentTypeSchema,
+  fields: z.unknown()
+}).strict();
+
+if (process.env.LOCAL_REQUIRE_DOCUMENT_REVIEW && !["true", "false"].includes(process.env.LOCAL_REQUIRE_DOCUMENT_REVIEW)) {
+  throw new Error("LOCAL_REQUIRE_DOCUMENT_REVIEW must be either 'true' or 'false'.");
+}
+
+if (!Number.isInteger(port) || port < 0 || port > 65535) {
+  throw new Error("LOCAL_API_PORT must be an integer between 0 and 65535.");
+}
+
+if (!new Set(["127.0.0.1", "::1", "localhost"]).has(host)) {
+  throw new Error(
+    "The local API can only bind to loopback. Use a TLS reverse proxy on this machine for remote access."
+  );
+}
+
+if (Boolean(bootstrapAdminEmail) !== Boolean(bootstrapAdminPassword)) {
+  throw new Error("Set both LOCAL_BOOTSTRAP_ADMIN_EMAIL and LOCAL_BOOTSTRAP_ADMIN_PASSWORD.");
+}
+
+if (bootstrapAdminEmail && !z.string().email().safeParse(bootstrapAdminEmail).success) {
+  throw new Error("LOCAL_BOOTSTRAP_ADMIN_EMAIL must be a valid email address.");
+}
+
+if (bootstrapAdminPassword && !bootstrapPasswordPattern.test(bootstrapAdminPassword)) {
+  throw new Error(
+    "LOCAL_BOOTSTRAP_ADMIN_PASSWORD must be at least 12 characters and include uppercase, lowercase, number and symbol."
+  );
+}
+
+const configuredPublicBaseUrl = process.env.LOCAL_PUBLIC_BASE_URL?.replace(/\/+$/, "");
+if (configuredPublicBaseUrl) {
+  const parsedPublicBaseUrl = new URL(configuredPublicBaseUrl);
+  if (
+    parsedPublicBaseUrl.protocol !== "https:" ||
+    parsedPublicBaseUrl.origin !== configuredPublicBaseUrl ||
+    parsedPublicBaseUrl.username ||
+    parsedPublicBaseUrl.password
+  ) {
+    throw new Error("LOCAL_PUBLIC_BASE_URL must be an HTTPS origin without credentials or a path.");
+  }
+}
+
+const corsOriginValues = process.env.LOCAL_CORS_ORIGINS === undefined
+  ? ["http://localhost:5173", "http://127.0.0.1:5173"]
+  : process.env.LOCAL_CORS_ORIGINS.split(",").map((origin) => origin.trim()).filter(Boolean);
+if (corsOriginValues.includes("*")) {
+  throw new Error("LOCAL_CORS_ORIGINS must list explicit origins; wildcard '*' is not allowed.");
+}
+for (const origin of corsOriginValues) {
+  const parsedOrigin = new URL(origin);
+  if (parsedOrigin.origin !== origin) {
+    throw new Error(`LOCAL_CORS_ORIGINS value must be an origin without a path: ${origin}`);
+  }
+}
+const localCorsOrigins = new Set(corsOriginValues);
+
+const requestWrites = new Set(["POST", "PUT", "DELETE"]);
+let databaseWriteTail: Promise<void> = Promise.resolve();
+let storageInitialization: Promise<void> | undefined;
+
+const acquireDatabaseWriteLock = async () => {
+  const previous = databaseWriteTail;
+  let release: () => void = () => {};
+  databaseWriteTail = new Promise<void>((resolveLock) => {
+    release = resolveLock;
+  });
+  await previous;
+  return release;
+};
 
 const roleToMode = (role: Role): Mode => role.toLowerCase() as Mode;
 
@@ -116,6 +335,7 @@ const hashPassword = (password: string, salt = randomBytes(16).toString("hex")) 
 });
 
 const verifyPassword = (password: string, user: LocalUser) => {
+  if (!user.passwordHash || !user.passwordSalt || user.passwordSetupRequired) return false;
   const expected = Buffer.from(user.passwordHash, "hex");
   const actual = Buffer.from(hashPassword(password, user.passwordSalt).hash, "hex");
   return expected.length === actual.length && timingSafeEqual(expected, actual);
@@ -129,6 +349,7 @@ const publicUser = (user: LocalUser) => ({
   role: user.role,
   mode: user.mode,
   active: user.active,
+  passwordSetupRequired: user.passwordSetupRequired ?? false,
   createdAt: user.createdAt
 });
 
@@ -155,136 +376,173 @@ const makeUser = (input: {
   };
 };
 
-const buildSeedDb = (): LocalDb => {
-  const now = new Date().toISOString();
+const buildSeedDb = (): LocalDb => ({
+  users: [],
+  sessions: [],
+  trips: [],
+  documents: [],
+  uploads: [],
+  downloads: [],
+  itineraries: []
+});
 
+const hashSessionToken = (token: string) => createHash("sha256").update(token).digest("hex");
+
+const normalizeDb = (raw: string): LocalDb => {
+  const parsed = JSON.parse(raw) as Omit<Partial<LocalDb>, "sessions"> & {
+    sessions?: Array<{ token?: string; tokenHash?: string; userId: string; expiresAt: number }>;
+  };
   return {
-    users: [
-      makeUser({
-        userId: "c1",
-        role: "CLIENT",
-        username: "Maria Silva",
-        email: "maria.silva@email.com",
-        password: "CasaForte#2026",
-        createdAt: "2026-01-01T00:00:00.000Z"
-      }),
-      makeUser({
-        userId: "demo-client-test-web",
-        role: "CLIENT",
-        username: "Cliente Teste",
-        email: "cliente.teste@example.com",
-        password: "CasaForte#2026",
-        createdAt: "2026-01-01T00:00:00.000Z"
-      }),
-      makeUser({
-        userId: "admin-george",
-        role: "ADMIN",
-        username: "George Lira",
-        email: "george.lira@casaforteturismo.com.br",
-        password: "CasaForte#2026",
-        createdAt: "2026-01-01T00:00:00.000Z"
-      }),
-      makeUser({
-        userId: "seller-casa-forte",
-        role: "SELLER",
-        username: "Consultor Casa Forte",
-        email: "vendedor@casaforteturismo.com.br",
-        password: "CasaForte#2026",
-        createdAt: "2026-01-01T00:00:00.000Z"
-      })
-    ],
-    sessions: [],
-    trips: [
-      {
-        tripId: "local-lisbon-2026",
-        title: "Experiencia Lisboa Premium",
-        destination: "Lisboa - Portugal",
-        destinationImageKey: "lisbon",
-        imageKey: "lisbon",
-        airportName: "Aeroporto Internacional do Recife (REC)",
-        airline: "TAP Air Portugal",
-        boardingDate: "2026-07-10",
-        boardingTime: "21:45",
-        flightNumber: "TP012",
-        seat: "12A",
-        boardingGate: "08",
-        flightStatus: "Confirmado",
-        roomNumber: "804",
-        floor: "8",
-        hotelName: "Avenida Palace Lisboa",
-        checkInDate: "2026-07-10",
-        checkOutDate: "2026-07-20",
-        startDate: "2026-07-10",
-        endDate: "2026-07-20",
-        status: "CONFIRMED",
-        clientId: "c1",
-        clientName: "Maria Silva",
-        sellerId: "seller-casa-forte",
-        createdAt: now,
-        updatedAt: now
+    users: parsed.users ?? [],
+    sessions: (parsed.sessions ?? []).flatMap((session) => {
+      if (session.tokenHash) {
+        return [{ tokenHash: session.tokenHash, userId: session.userId, expiresAt: session.expiresAt }];
       }
-    ],
-    documents: [],
-    uploads: [],
-    downloads: []
+      // Hash preexisting tokens on upgrade, retaining their current expiry.
+      return session.token
+        ? [{ tokenHash: hashSessionToken(session.token), userId: session.userId, expiresAt: session.expiresAt }]
+        : [];
+    }),
+    trips: parsed.trips ?? [],
+    documents: parsed.documents ?? [],
+    uploads: parsed.uploads ?? [],
+    downloads: parsed.downloads ?? [],
+    itineraries: parsed.itineraries ?? []
   };
 };
 
-const ensureStorage = async () => {
+const prepareInitialAdmin = (db: LocalDb) => {
+  let changed = false;
+
+  for (const user of db.users) {
+    if ((legacyDemoEmails.has(user.email) || legacyDemoUserIds.has(user.userId)) && user.active) {
+      user.active = false;
+      changed = true;
+    }
+  }
+
+  if (!db.users.some((user) => user.role === "ADMIN" && user.active)) {
+    if (!bootstrapAdminEmail || !bootstrapAdminPassword) {
+      throw new Error(
+        "No active local administrator exists. Set LOCAL_BOOTSTRAP_ADMIN_EMAIL and LOCAL_BOOTSTRAP_ADMIN_PASSWORD to initialize or recover one."
+      );
+    }
+
+    const admin = db.users.find((user) => user.email === bootstrapAdminEmail);
+    if (admin && admin.role !== "ADMIN") {
+      throw new Error("LOCAL_BOOTSTRAP_ADMIN_EMAIL already belongs to a non-admin user.");
+    }
+
+    if (admin) {
+      const password = hashPassword(bootstrapAdminPassword);
+      admin.passwordHash = password.hash;
+      admin.passwordSalt = password.salt;
+      admin.active = true;
+      if (admin.username !== bootstrapAdminName) admin.username = bootstrapAdminName;
+    } else {
+      db.users.push(makeUser({
+        userId: randomUUID(),
+        role: "ADMIN",
+        username: bootstrapAdminName,
+        email: bootstrapAdminEmail,
+        password: bootstrapAdminPassword
+      }));
+    }
+    changed = true;
+  }
+
+  return changed;
+};
+
+const initializeStorage = async () => {
   await mkdir(dataDir, { recursive: true });
   await mkdir(uploadsDir, { recursive: true });
 
   if (!existsSync(dbPath)) {
     await writeDb(buildSeedDb());
   }
+
+  const raw = await readFile(dbPath, "utf8");
+  const parsed = JSON.parse(raw) as {
+    itineraries?: unknown;
+    sessions?: Array<{ token?: string; tokenHash?: string }>;
+  };
+  const hasLegacySessionTokens = parsed.sessions?.some((session) => Boolean(session.token) && !session.tokenHash) ?? false;
+  const db = normalizeDb(raw);
+  if (prepareInitialAdmin(db) || hasLegacySessionTokens || !Array.isArray(parsed.itineraries)) {
+    await writeDb(db);
+  }
+};
+
+const ensureStorage = async () => {
+  storageInitialization ??= initializeStorage();
+  return storageInitialization;
 };
 
 const readDb = async (): Promise<LocalDb> => {
   await ensureStorage();
   const raw = await readFile(dbPath, "utf8");
-  const parsed = JSON.parse(raw) as Partial<LocalDb>;
-
-  return {
-    users: parsed.users ?? [],
-    sessions: parsed.sessions ?? [],
-    trips: parsed.trips ?? [],
-    documents: parsed.documents ?? [],
-    uploads: parsed.uploads ?? [],
-    downloads: parsed.downloads ?? []
-  };
+  return normalizeDb(raw);
 };
 
 const writeDb = async (db: LocalDb) => {
   await mkdir(dirname(dbPath), { recursive: true });
-  const tmpPath = `${dbPath}.${process.pid}.tmp`;
-  await writeFile(tmpPath, JSON.stringify(db, null, 2));
+  const tmpPath = `${dbPath}.${process.pid}.${randomUUID()}.tmp`;
+  await writeFile(tmpPath, JSON.stringify(db, null, 2), { flag: "wx", mode: 0o600 });
   await rename(tmpPath, dbPath);
 };
 
-const readBodyBuffer = async (request: IncomingMessage) =>
+export const readBodyBuffer = async (request: IncomingMessage, maxBytes: number) =>
   new Promise<Buffer>((resolveBody, rejectBody) => {
-    const chunks: Buffer[] = [];
+    const declaredLength = Number(request.headers["content-length"]);
+    if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
+      request.on("error", rejectBody);
+      request.resume();
+      rejectBody(Object.assign(new Error("Request body is too large"), { statusCode: 413 }));
+      return;
+    }
 
-    request.on("data", (chunk) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
-    request.on("end", () => resolveBody(Buffer.concat(chunks)));
+    const chunks: Buffer[] = [];
+    let size = 0;
+    let rejected = false;
+
+    request.on("data", (chunk) => {
+      if (rejected) return;
+      const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      size += buffer.length;
+      if (size > maxBytes) {
+        rejected = true;
+        chunks.length = 0;
+        rejectBody(Object.assign(new Error("Request body is too large"), { statusCode: 413 }));
+        return;
+      }
+      chunks.push(buffer);
+    });
+    request.on("end", () => {
+      if (!rejected) resolveBody(Buffer.concat(chunks));
+    });
     request.on("error", rejectBody);
   });
 
 const readJsonBody = async <T>(request: IncomingMessage): Promise<T> => {
-  const buffer = await readBodyBuffer(request);
+  const buffer = await readBodyBuffer(request, jsonBodyMaxBytes);
 
   if (buffer.length === 0) {
     return {} as T;
   }
 
-  return JSON.parse(buffer.toString("utf8")) as T;
+  try {
+    return JSON.parse(buffer.toString("utf8")) as T;
+  } catch {
+    throw Object.assign(new Error("Request body must be valid JSON"), { statusCode: 400 });
+  }
 };
 
 const corsHeaders = {
-  "access-control-allow-origin": "*",
   "access-control-allow-methods": "GET,POST,PUT,DELETE,OPTIONS",
   "access-control-allow-headers": "authorization,content-type",
-  "access-control-max-age": "86400"
+  "access-control-max-age": "86400",
+  vary: "Origin"
 };
 
 const sendJson = (response: ServerResponse, statusCode: number, data: unknown, requestId = randomUUID()) => {
@@ -329,10 +587,11 @@ const requireAuth = (request: IncomingMessage, db: LocalDb): AuthenticatedReques
   }
 
   const now = Date.now();
-  const session = db.sessions.find((candidate) => candidate.token === token && candidate.expiresAt > now);
+  const tokenHash = hashSessionToken(token);
+  const session = db.sessions.find((candidate) => candidate.tokenHash === tokenHash && candidate.expiresAt > now);
   const user = session ? db.users.find((candidate) => candidate.userId === session.userId) : undefined;
 
-  if (!session || !user?.active) {
+  if (!session || !user?.active || user.passwordSetupRequired) {
     throw Object.assign(new Error("Invalid or expired token"), { statusCode: 401 });
   }
 
@@ -380,15 +639,15 @@ const inferImageKey = (trip: { destination?: string; title?: string }) => {
   return rules.find((rule) => rule.terms.some((term) => text.includes(term)))?.key ?? "lisbon";
 };
 
-const getBaseUrl = (request: IncomingMessage) => {
-  const configured = process.env.LOCAL_PUBLIC_BASE_URL?.replace(/\/+$/, "");
-
-  if (configured) {
-    return configured;
+const getBaseUrl = () => {
+  if (configuredPublicBaseUrl) {
+    return configuredPublicBaseUrl;
   }
 
-  const host = getHeader(request, "host") ?? `127.0.0.1:${port}`;
-  return `http://${host}`;
+  const address = server.address();
+  const actualPort = address && typeof address === "object" ? address.port : port;
+  const baseHost = host === "::1" ? "[::1]" : host;
+  return `http://${baseHost}:${actualPort}`;
 };
 
 const sanitizePdfFileName = (fileName: string) => {
@@ -397,22 +656,57 @@ const sanitizePdfFileName = (fileName: string) => {
   return clean.toLowerCase().endsWith(".pdf") ? clean : `${clean}.pdf`;
 };
 
+const publicDocument = (document: LocalDocument) => ({
+  documentId: document.documentId,
+  tripId: document.tripId,
+  fileName: document.fileName,
+  documentType: document.documentType,
+  contentType: document.contentType,
+  sizeBytes: document.sizeBytes,
+  status: document.status,
+  createdAt: document.createdAt,
+  updatedAt: document.updatedAt
+});
+
 const handleAuthLogin = async (request: IncomingMessage, response: ServerResponse, db: LocalDb) => {
+  const forwardedIp = configuredPublicBaseUrl ? getHeader(request, "x-real-ip")?.trim() : undefined;
+  const ip = forwardedIp && isIP(forwardedIp) ? forwardedIp : request.socket.remoteAddress ?? "unknown";
+  const now = Date.now();
+  for (const [key, value] of loginFailures) {
+    if (now - value.windowStartedAt >= loginWindowMs * 2) loginFailures.delete(key);
+  }
+  let attempt = loginFailures.get(ip);
+  if (!attempt || now - attempt.windowStartedAt >= loginWindowMs) {
+    attempt = { count: 0, windowStartedAt: now, blockedUntil: 0 };
+    loginFailures.set(ip, attempt);
+  }
+  if (attempt.blockedUntil > now) {
+    sendError(response, 429, "Muitas tentativas de login. Aguarde antes de tentar novamente.");
+    return;
+  }
+
   const body = await readJsonBody<{ email?: string; username?: string; password?: string }>(request);
   const email = normalizeEmail(body.email ?? body.username ?? "");
   const password = body.password ?? "";
   const user = db.users.find((candidate) => candidate.email === email && candidate.active);
 
   if (!user || !verifyPassword(password, user)) {
+    attempt.count += 1;
+    if (attempt.count >= loginMaxFailures) {
+      attempt.blockedUntil = now + loginWindowMs;
+      sendError(response, 429, "Muitas tentativas de login. Aguarde antes de tentar novamente.");
+      return;
+    }
     sendError(response, 401, "E-mail ou senha invalidos");
     return;
   }
 
+  loginFailures.delete(ip);
   const token = randomBytes(32).toString("base64url");
   const expiresAt = Date.now() + sessionTtlMs;
 
   db.sessions = db.sessions.filter((session) => session.expiresAt > Date.now());
-  db.sessions.push({ token, userId: user.userId, expiresAt });
+  db.sessions.push({ tokenHash: hashSessionToken(token), userId: user.userId, expiresAt });
   await writeDb(db);
 
   sendJson(response, 200, {
@@ -421,6 +715,15 @@ const handleAuthLogin = async (request: IncomingMessage, response: ServerRespons
     idToken: token,
     expiresAt
   });
+};
+
+const handleAuthLogout = async (request: IncomingMessage, response: ServerResponse, db: LocalDb) => {
+  const auth = requireAuth(request, db);
+  await readJsonBody<unknown>(request);
+  const tokenHash = hashSessionToken(auth.token);
+  db.sessions = db.sessions.filter((session) => session.tokenHash !== tokenHash);
+  await writeDb(db);
+  sendJson(response, 200, { loggedOut: true });
 };
 
 const handleCreateUser = async (request: IncomingMessage, response: ServerResponse, db: LocalDb) => {
@@ -433,6 +736,33 @@ const handleCreateUser = async (request: IncomingMessage, response: ServerRespon
     password?: string;
     role?: Role;
   }>(request);
+  if (typeof body !== "object" || body === null || Array.isArray(body)) {
+    sendError(response, 400, "Informe os dados validos do usuario.");
+    return;
+  }
+  if (body.role === "CLIENT") {
+    const payload = parseClientInvitation(body);
+    if (db.users.some((user) => user.email === payload.email)) {
+      sendError(response, 409, "Usuario ja existe");
+      return;
+    }
+    const invitation = createActivationToken();
+    const url = activationUrl(invitation.token);
+    await assertActivationEmailConfigured();
+    await sendActivationEmail({
+      email: payload.email, name: payload.name, activationUrl: url, expiresAt: invitation.expiresAt
+    });
+    const user: LocalUser = {
+      userId: randomUUID(), mode: "client", role: "CLIENT", username: payload.name,
+      email: payload.email, active: true, passwordSetupRequired: true,
+      activationTokenHash: invitation.tokenHash, activationExpiresAt: invitation.expiresAt,
+      createdAt: new Date().toISOString()
+    };
+    db.users.push(user);
+    await writeDb(db);
+    sendJson(response, 201, { user: publicUser(user), invitationSent: true });
+    return;
+  }
   const name = (body.name ?? body.username ?? "").trim();
   const email = normalizeEmail(body.email ?? "");
   const role = body.role;
@@ -440,6 +770,11 @@ const handleCreateUser = async (request: IncomingMessage, response: ServerRespon
 
   if (!name || !email || !password || !role || !["CLIENT", "SELLER", "ADMIN"].includes(role)) {
     sendError(response, 400, "Informe nome, e-mail, senha e perfil valido");
+    return;
+  }
+
+  if (!bootstrapPasswordPattern.test(password)) {
+    sendError(response, 400, "A senha deve ter 12 caracteres, maiuscula, minuscula, numero e simbolo");
     return;
   }
 
@@ -461,6 +796,95 @@ const handleCreateUser = async (request: IncomingMessage, response: ServerRespon
   sendJson(response, 201, { user: publicUser(user) });
 };
 
+const handleResendActivation = async (
+  request: IncomingMessage, response: ServerResponse, db: LocalDb, userId: string
+) => {
+  const auth = requireAuth(request, db);
+  requireRole(auth.user, "ADMIN");
+  await readJsonBody<unknown>(request);
+  const user = db.users.find((candidate) => candidate.userId === userId && candidate.role === "CLIENT");
+  if (!user) {
+    sendError(response, 404, "Cliente nao encontrado");
+    return;
+  }
+  if (!user.active || !user.passwordSetupRequired) {
+    sendError(response, 409, "O cliente ja definiu sua senha ou esta desativado.");
+    return;
+  }
+  const now = Date.now();
+  for (const [key, sentAt] of activationResends) {
+    if (now - sentAt >= 60_000) activationResends.delete(key);
+  }
+  const resendKey = `${auth.user.userId}:${user.userId}`;
+  if (activationResends.has(resendKey)) {
+    sendError(response, 429, "Aguarde um minuto antes de reenviar o convite.");
+    return;
+  }
+  const invitation = createActivationToken();
+  const url = activationUrl(invitation.token);
+  await assertActivationEmailConfigured();
+  await sendActivationEmail({ email: user.email, name: user.username, activationUrl: url, expiresAt: invitation.expiresAt });
+  user.activationTokenHash = invitation.tokenHash;
+  user.activationExpiresAt = invitation.expiresAt;
+  await writeDb(db);
+  activationResends.set(resendKey, now);
+  sendJson(response, 200, { sent: true });
+};
+
+const handleActivateClient = async (request: IncomingMessage, response: ServerResponse, db: LocalDb) => {
+  const forwardedIp = configuredPublicBaseUrl ? getHeader(request, "x-real-ip")?.trim() : undefined;
+  const ip = forwardedIp && isIP(forwardedIp) ? forwardedIp : request.socket.remoteAddress ?? "unknown";
+  const now = Date.now();
+  for (const [key, attempt] of activationAttempts) {
+    if (now - attempt.windowStartedAt >= loginWindowMs) activationAttempts.delete(key);
+  }
+  const attempt = activationAttempts.get(ip) ?? { count: 0, windowStartedAt: now };
+  if (attempt.count >= 10) {
+    sendError(response, 429, "Muitas tentativas de ativacao. Aguarde antes de tentar novamente.");
+    return;
+  }
+  attempt.count += 1;
+  activationAttempts.set(ip, attempt);
+  const payload = parseClientActivation(await readJsonBody<unknown>(request));
+  const tokenHash = hashActivationToken(payload.token);
+  const user = db.users.find((candidate) => candidate.role === "CLIENT" && candidate.active &&
+    candidate.passwordSetupRequired && candidate.activationTokenHash === tokenHash &&
+    (candidate.activationExpiresAt ?? 0) > now);
+  if (!user) {
+    sendError(response, 400, invalidActivationMessage);
+    return;
+  }
+  const password = hashPassword(payload.password);
+  user.passwordHash = password.hash;
+  user.passwordSalt = password.salt;
+  user.passwordSetupRequired = false;
+  delete user.activationTokenHash;
+  delete user.activationExpiresAt;
+  db.sessions = db.sessions.filter((session) => session.userId !== user.userId);
+  await writeDb(db);
+  activationAttempts.delete(ip);
+  sendJson(response, 200, { activated: true });
+};
+
+const handleListUsers = (request: IncomingMessage, response: ServerResponse, db: LocalDb, url: URL) => {
+  const auth = requireAuth(request, db);
+  requireRole(auth.user, "ADMIN");
+  const query = parseUserListQuery(url.searchParams);
+  const offset = decodeLocalUserCursor(query.nextToken, query.role);
+  const filteredUsers = db.users
+    .filter((user) => user.role === query.role)
+    .sort((left, right) => left.createdAt.localeCompare(right.createdAt) || left.userId.localeCompare(right.userId));
+  const users = filteredUsers.slice(offset, offset + query.limit).map(publicUser);
+  const nextOffset = offset + users.length;
+
+  sendJson(response, 200, {
+    users,
+    nextToken: nextOffset < filteredUsers.length
+      ? encodeLocalUserCursor(query.role, nextOffset)
+      : undefined
+  });
+};
+
 const handleListTrips = (request: IncomingMessage, response: ServerResponse, db: LocalDb) => {
   const auth = requireAuth(request, db);
   const trips = db.trips.filter((trip) => canAccessTrip(auth.user, trip));
@@ -477,6 +901,16 @@ const handleUpsertTrip = async (request: IncomingMessage, response: ServerRespon
   }
 
   const body = await readJsonBody<Partial<LocalTrip>>(request);
+  const touristDestinationsResult =
+    body.touristDestinations === undefined
+      ? undefined
+      : touristDestinationsSchema.safeParse(body.touristDestinations);
+
+  if (touristDestinationsResult && !touristDestinationsResult.success) {
+    sendError(response, 400, "Destinos turísticos inválidos.");
+    return;
+  }
+
   const destination = body.destination?.trim();
   const title = body.title?.trim() || (destination ? `Viagem para ${destination}` : "");
   const clientId = body.clientId?.trim();
@@ -498,6 +932,20 @@ const handleUpsertTrip = async (request: IncomingMessage, response: ServerRespon
     return;
   }
 
+  if (auth.user.role === "SELLER" && existingTrip && existingTrip.clientId !== clientId) {
+    sendError(response, 403, "Vendedor nao pode trocar o cliente associado a uma viagem");
+    return;
+  }
+
+  if (
+    auth.user.role === "SELLER" &&
+    !existingTrip &&
+    !db.trips.some((trip) => trip.sellerId === auth.user.userId && trip.clientId === clientId)
+  ) {
+    sendError(response, 403, "Vendedor so pode criar viagens para clientes da propria carteira");
+    return;
+  }
+
   const now = new Date().toISOString();
   const imageKey = body.destinationImageKey ?? body.imageKey ?? existingTrip?.imageKey ?? inferImageKey({ destination, title });
   const sellerId = auth.user.role === "SELLER" ? auth.user.userId : body.sellerId ?? existingTrip?.sellerId;
@@ -507,6 +955,10 @@ const handleUpsertTrip = async (request: IncomingMessage, response: ServerRespon
     tripId,
     title,
     destination,
+    touristDestinations:
+      auth.user.role === "ADMIN"
+        ? touristDestinationsResult?.data ?? existingTrip?.touristDestinations ?? []
+        : existingTrip?.touristDestinations ?? [],
     destinationImageKey: imageKey,
     imageKey,
     startDate,
@@ -539,6 +991,79 @@ const getTripOr404 = (db: LocalDb, tripId: string) => {
   return trip;
 };
 
+const handleCreateItinerary = async (
+  request: IncomingMessage,
+  response: ServerResponse,
+  db: LocalDb,
+  tripId: string
+) => {
+  const auth = requireAuth(request, db);
+  const trip = getTripOr404(db, tripId);
+  const canCreate =
+    auth.user.role === "ADMIN" ||
+    (auth.user.role === "SELLER" && trip.sellerId === auth.user.userId) ||
+    (auth.user.role === "CLIENT" && trip.clientId === auth.user.userId);
+
+  if (!canCreate) {
+    sendError(response, 403, "Usuario nao pode criar roteiro para esta viagem");
+    return;
+  }
+
+  if (!mutableTripStatuses.includes(trip.status)) {
+    sendError(response, 409, `Viagem com status ${trip.status} nao permite alteracao de roteiro`);
+    return;
+  }
+
+  const parsedBody = createItinerarySchema.safeParse(await readJsonBody<unknown>(request));
+  if (!parsedBody.success) {
+    sendError(response, 400, "Payload de roteiro invalido", parsedBody.error.flatten());
+    return;
+  }
+
+  const payload = parsedBody.data;
+  const documents = payload.documentIds.map((documentId) =>
+    db.documents.find((document) => document.tripId === tripId && document.documentId === documentId)
+  );
+  const missingDocumentIds = payload.documentIds.filter((_, index) => !documents[index]);
+  if (missingDocumentIds.length > 0) {
+    sendError(response, 400, "Alguns documentos nao pertencem a esta viagem", { missingIds: missingDocumentIds });
+    return;
+  }
+
+  const now = new Date().toISOString();
+  const itineraryId = randomUUID();
+  const itinerary: LocalItinerary = {
+    itineraryId,
+    tripId,
+    title: payload.title,
+    days: payload.days,
+    documentRefs: documents.flatMap((document) => document ? [{
+      documentId: document.documentId,
+      fileName: document.fileName,
+      s3Bucket: "local",
+      s3Key: `documents/${document.documentId}.pdf`,
+      contentType: document.contentType
+    }] : []),
+    createdByUserId: auth.user.userId,
+    status: "ACTIVE",
+    createdAt: now,
+    updatedAt: now
+  };
+
+  db.itineraries.unshift(itinerary);
+  trip.updatedAt = now;
+  await writeDb(db);
+
+  sendJson(response, 201, {
+    itineraryId,
+    tripId,
+    title: itinerary.title,
+    status: itinerary.status,
+    documentRefs: itinerary.documentRefs,
+    createdAt: now
+  });
+};
+
 const handleListDocuments = (request: IncomingMessage, response: ServerResponse, db: LocalDb, tripId: string) => {
   const auth = requireAuth(request, db);
   const trip = getTripOr404(db, tripId);
@@ -549,7 +1074,7 @@ const handleListDocuments = (request: IncomingMessage, response: ServerResponse,
   }
 
   sendJson(response, 200, {
-    documents: db.documents.filter((document) => document.tripId === tripId)
+    documents: db.documents.filter((document) => document.tripId === tripId).map(publicDocument)
   });
 };
 
@@ -567,18 +1092,12 @@ const handleCreateUploadUrl = async (
     return;
   }
 
-  const body = await readJsonBody<{
-    fileName?: string;
-    documentType?: string;
-    contentType?: string;
-    sizeBytes?: number;
-    status?: DocumentStatus;
-  }>(request);
-
-  if (!body.fileName || body.contentType !== "application/pdf") {
-    sendError(response, 400, "Envie um PDF valido");
+  const parsedBody = createDocumentUploadSchema.safeParse(await readJsonBody<unknown>(request));
+  if (!parsedBody.success) {
+    sendError(response, 400, "Informe um PDF valido com tamanho entre 1 byte e 25 MiB", parsedBody.error.flatten());
     return;
   }
+  const body = parsedBody.data;
 
   const now = new Date().toISOString();
   const documentId = randomUUID();
@@ -590,7 +1109,7 @@ const handleCreateUploadUrl = async (
     documentType: body.documentType ?? "OTHER",
     contentType: "application/pdf",
     sizeBytes: body.sizeBytes ?? 0,
-    status: body.status ?? "PENDING_UPLOAD",
+    status: "PENDING_UPLOAD",
     createdAt: now,
     updatedAt: now,
     createdByUserId: auth.user.userId
@@ -606,16 +1125,53 @@ const handleCreateUploadUrl = async (
   await writeDb(db);
 
   sendJson(response, 201, {
-    document,
+    document: publicDocument(document),
     upload: {
-      method: "PUT",
-      url: `${getBaseUrl(request)}/uploads/${uploadId}`,
+      method: "POST",
+      url: `${getBaseUrl()}/uploads/${uploadId}`,
       expiresAt: new Date(Date.now() + transientTokenTtlMs).toISOString(),
-      headers: {
-        "content-type": "application/pdf"
-      }
+      fields: {}
     }
   });
+};
+
+export const extractMultipartPdf = (body: Buffer, contentType: string | undefined) => {
+  const boundaryMatch = contentType?.match(/boundary=(?:"([^"]+)"|([^;]+))/i);
+  const boundaryValue = boundaryMatch?.[1] ?? boundaryMatch?.[2]?.trim();
+  if (!boundaryValue) return undefined;
+
+  const boundary = Buffer.from(`--${boundaryValue}`);
+  const separator = Buffer.from("\r\n\r\n");
+  let partStart = body.indexOf(boundary);
+
+  while (partStart >= 0) {
+    const headerStart = partStart + boundary.length + 2;
+    const headersEnd = body.indexOf(separator, headerStart);
+    if (headersEnd < 0) return undefined;
+
+    const headers = body.subarray(headerStart, headersEnd).toString("utf8");
+    const nextBoundary = body.indexOf(boundary, headersEnd + separator.length);
+    if (nextBoundary < 0) return undefined;
+
+    if (/content-disposition:\s*form-data;[^\r\n]*name="file"/i.test(headers)) {
+      const partContentType = headers.match(/content-type:\s*([^\r\n]+)/i)?.[1]?.trim().toLowerCase();
+      if (partContentType !== "application/pdf") return undefined;
+      const contentEnd = nextBoundary >= 2 && body.subarray(nextBoundary - 2, nextBoundary).equals(Buffer.from("\r\n"))
+        ? nextBoundary - 2
+        : nextBoundary;
+      return body.subarray(headersEnd + separator.length, contentEnd);
+    }
+
+    partStart = nextBoundary;
+  }
+
+  return undefined;
+};
+
+export const isPdfFile = (body: Buffer) => {
+  const headerWindow = body.subarray(0, Math.min(body.length, 1024)).toString("latin1");
+  const footerWindow = body.subarray(Math.max(0, body.length - 2048)).toString("latin1").trimEnd();
+  return headerWindow.includes("%PDF-") && footerWindow.endsWith("%%EOF");
 };
 
 const handleUpload = async (request: IncomingMessage, response: ServerResponse, db: LocalDb, uploadId: string) => {
@@ -633,7 +1189,31 @@ const handleUpload = async (request: IncomingMessage, response: ServerResponse, 
     return;
   }
 
-  const buffer = await readBodyBuffer(request);
+  const requestContentType = getHeader(request, "content-type");
+  let buffer: Buffer;
+  if (request.method === "PUT" && requestContentType?.split(";")[0].trim().toLowerCase() === "application/pdf") {
+    buffer = await readBodyBuffer(request, pdfUploadMaxBytes);
+  } else if (request.method === "POST" && requestContentType?.toLowerCase().startsWith("multipart/form-data")) {
+    const multipartBody = await readBodyBuffer(request, pdfUploadMaxBytes + 128 * 1024);
+    const pdf = extractMultipartPdf(multipartBody, requestContentType);
+    if (!pdf) {
+      sendError(response, 400, "Envie um arquivo PDF no campo file");
+      return;
+    }
+    buffer = pdf;
+  } else {
+    sendError(response, 415, "O envio precisa usar PUT application/pdf ou POST multipart/form-data");
+    return;
+  }
+
+  if (
+    buffer.length === 0 ||
+    buffer.length > pdfUploadMaxBytes ||
+    (document.sizeBytes > 0 && buffer.length !== document.sizeBytes)
+  ) {
+    sendError(response, 400, "O tamanho do arquivo enviado difere do tamanho informado");
+    return;
+  }
   const localPath = join(uploadsDir, `${document.documentId}.pdf`);
 
   await writeFile(localPath, buffer);
@@ -642,7 +1222,116 @@ const handleUpload = async (request: IncomingMessage, response: ServerResponse, 
   document.updatedAt = new Date().toISOString();
   db.uploads = db.uploads.filter((candidate) => candidate.uploadId !== uploadId);
   await writeDb(db);
-  sendJson(response, 200, { document });
+  sendJson(response, 200, { document: publicDocument(document) });
+};
+
+const handleUpdateDocumentStatus = async (
+  request: IncomingMessage,
+  response: ServerResponse,
+  db: LocalDb,
+  tripId: string,
+  documentId: string
+) => {
+  const auth = requireAuth(request, db);
+  const trip = getTripOr404(db, tripId);
+  if (!canManageTrip(auth.user, trip)) {
+    sendError(response, 403, "Usuario nao pode gerenciar documentos desta viagem");
+    return;
+  }
+
+  const parsedBody = updateDocumentStatusSchema.safeParse(await readJsonBody<unknown>(request));
+  if (!parsedBody.success) {
+    sendError(response, 400, "Status de documento invalido", parsedBody.error.flatten());
+    return;
+  }
+
+  const document = db.documents.find((candidate) => candidate.tripId === tripId && candidate.documentId === documentId);
+  if (!document) {
+    sendError(response, 404, "Documento nao encontrado");
+    return;
+  }
+
+  const { status } = parsedBody.data;
+  if (status === "ARCHIVED" && auth.user.role !== "ADMIN") {
+    sendError(response, 403, "Somente administradores podem arquivar documentos");
+    return;
+  }
+  if (status === "AVAILABLE" && requireDocumentReview && auth.user.role !== "ADMIN") {
+    sendError(response, 403, "A liberacao de documentos pendentes exige um administrador");
+    return;
+  }
+
+  if (status === "AVAILABLE") {
+    if (!document.localPath || !existsSync(document.localPath)) {
+      sendError(response, 409, "O arquivo ainda nao foi enviado");
+      return;
+    }
+    const pdf = await readFile(document.localPath);
+    if (!isPdfFile(pdf)) {
+      sendError(response, 415, "O arquivo enviado nao e um PDF valido");
+      return;
+    }
+  }
+
+  document.status = status;
+  document.updatedAt = new Date().toISOString();
+  await writeDb(db);
+  sendJson(response, 200, { document: publicDocument(document) });
+};
+
+const handleUpdateTripTravelDetails = async (
+  request: IncomingMessage,
+  response: ServerResponse,
+  db: LocalDb,
+  tripId: string,
+  documentId: string
+) => {
+  const auth = requireAuth(request, db);
+  const trip = getTripOr404(db, tripId);
+  if (!canManageTrip(auth.user, trip)) {
+    sendError(response, 403, "Usuario nao pode atualizar os dados desta viagem");
+    return;
+  }
+
+  const parsedRequest = updateTripTravelDetailsSchema.safeParse(await readJsonBody<unknown>(request));
+  if (!parsedRequest.success) {
+    sendError(response, 400, "Dados extraidos invalidos", parsedRequest.error.flatten());
+    return;
+  }
+
+  const { documentType, fields: rawFields } = parsedRequest.data;
+  const document = db.documents.find((candidate) => candidate.tripId === tripId && candidate.documentId === documentId);
+  if (!document) {
+    sendError(response, 404, "Documento nao encontrado");
+    return;
+  }
+  if (document.status !== "AVAILABLE" || document.documentType !== documentType) {
+    sendError(response, 409, "O documento precisa estar liberado e corresponder ao servico selecionado");
+    return;
+  }
+
+  const fieldsResult = travelDetailsSchemaFor(documentType, rawFields);
+  if (!fieldsResult.success) {
+    sendError(response, 400, "Dados extraidos invalidos", fieldsResult.error);
+    return;
+  }
+  const fields = fieldsResult.data;
+  if (Object.keys(fields).length === 0) {
+    sendError(response, 400, "Nenhuma informacao foi reconhecida no documento");
+    return;
+  }
+
+  Object.assign(trip, fields, { updatedAt: new Date().toISOString() });
+  await writeDb(db);
+  sendJson(response, 200, { trip });
+};
+
+const travelDetailsSchemaFor = (documentType: TravelDocumentType, fields: unknown) => {
+  try {
+    return { success: true as const, data: parseTravelDetails(documentType, fields) };
+  } catch (error) {
+    return { success: false as const, error: error instanceof z.ZodError ? error.flatten() : undefined };
+  }
 };
 
 const handleCreateDownloadUrl = async (
@@ -653,6 +1342,7 @@ const handleCreateDownloadUrl = async (
   documentId: string
 ) => {
   const auth = requireAuth(request, db);
+  await readJsonBody<unknown>(request);
   const trip = getTripOr404(db, tripId);
 
   if (!canAccessTrip(auth.user, trip)) {
@@ -667,16 +1357,21 @@ const handleCreateDownloadUrl = async (
     return;
   }
 
+  if (document.status !== "AVAILABLE") {
+    sendError(response, 409, "Documento nao esta liberado para download");
+    return;
+  }
+
   const downloadId = randomUUID();
   const expiresAt = Date.now() + transientTokenTtlMs;
   db.downloads.push({ downloadId, documentId, expiresAt });
   await writeDb(db);
 
   sendJson(response, 200, {
-    document,
+    document: publicDocument(document),
     download: {
       method: "GET",
-      url: `${getBaseUrl(request)}/downloads/${downloadId}`,
+      url: `${getBaseUrl()}/downloads/${downloadId}`,
       expiresAt: new Date(expiresAt).toISOString()
     }
   });
@@ -692,6 +1387,11 @@ const handleDownload = async (_request: IncomingMessage, response: ServerRespons
 
   if (!download || !document?.localPath || !existsSync(document.localPath)) {
     sendError(response, 404, "Download expirado ou documento nao encontrado");
+    return;
+  }
+
+  if (document.status !== "AVAILABLE") {
+    sendError(response, 404, "Download expirado ou documento indisponivel");
     return;
   }
 
@@ -757,8 +1457,9 @@ const getContentType = (filePath: string) => {
 
 const serveStaticWeb = async (url: URL, response: ServerResponse) => {
   let filePath = resolve(webDistDir, `.${decodeURIComponent(url.pathname)}`);
+  const relativePath = relative(webDistDir, filePath);
 
-  if (!filePath.startsWith(webDistDir)) {
+  if (relativePath === ".." || relativePath.startsWith(`..${sep}`) || isAbsolute(relativePath)) {
     notFound(response);
     return;
   }
@@ -781,10 +1482,16 @@ const serveStaticWeb = async (url: URL, response: ServerResponse) => {
   }
 };
 
-const server = createServer(async (request, response) => {
+export const server = createServer(async (request, response) => {
   const requestId = randomUUID();
+  let releaseWriteLock: (() => void) | undefined;
 
   try {
+    const requestOrigin = getHeader(request, "origin");
+    if (requestOrigin && localCorsOrigins.has(requestOrigin)) {
+      response.setHeader("access-control-allow-origin", requestOrigin);
+    }
+
     if (request.method === "OPTIONS") {
       response.writeHead(204, corsHeaders);
       response.end();
@@ -793,20 +1500,45 @@ const server = createServer(async (request, response) => {
 
     const url = new URL(request.url ?? "/", `http://${getHeader(request, "host") ?? "localhost"}`);
     const pathParts = url.pathname.split("/").filter(Boolean);
-    const db = await readDb();
 
     if (request.method === "GET" && url.pathname === "/health") {
-      sendJson(response, 200, { status: "ok", dataDir });
+      sendJson(response, 200, { status: "ok" });
       return;
     }
+
+    if (requestWrites.has(request.method ?? "")) {
+      releaseWriteLock = await acquireDatabaseWriteLock();
+    }
+
+    const db = await readDb();
 
     if (request.method === "POST" && url.pathname === "/auth/login") {
       await handleAuthLogin(request, response, db);
       return;
     }
 
+    if (request.method === "POST" && url.pathname === "/auth/activate") {
+      await handleActivateClient(request, response, db);
+      return;
+    }
+
+    if (request.method === "POST" && url.pathname === "/auth/logout") {
+      await handleAuthLogout(request, response, db);
+      return;
+    }
+
     if (request.method === "POST" && url.pathname === "/users") {
       await handleCreateUser(request, response, db);
+      return;
+    }
+
+    if (request.method === "GET" && url.pathname === "/users") {
+      handleListUsers(request, response, db, url);
+      return;
+    }
+
+    if (request.method === "POST" && pathParts[0] === "users" && pathParts[2] === "activation-email" && pathParts.length === 3) {
+      await handleResendActivation(request, response, db, pathParts[1]);
       return;
     }
 
@@ -817,6 +1549,16 @@ const server = createServer(async (request, response) => {
 
     if (request.method === "POST" && url.pathname === "/trips") {
       await handleUpsertTrip(request, response, db);
+      return;
+    }
+
+    if (
+      request.method === "POST" &&
+      pathParts[0] === "trips" &&
+      pathParts[2] === "itineraries" &&
+      pathParts.length === 3
+    ) {
+      await handleCreateItinerary(request, response, db, pathParts[1]);
       return;
     }
 
@@ -840,10 +1582,32 @@ const server = createServer(async (request, response) => {
       request.method === "POST" &&
       pathParts[0] === "trips" &&
       pathParts[2] === "documents" &&
+      pathParts[4] === "extracted-details" &&
+      pathParts.length === 5
+    ) {
+      await handleUpdateTripTravelDetails(request, response, db, pathParts[1], pathParts[3]);
+      return;
+    }
+
+    if (
+      request.method === "POST" &&
+      pathParts[0] === "trips" &&
+      pathParts[2] === "documents" &&
       pathParts[4] === "download-url" &&
       pathParts.length === 5
     ) {
       await handleCreateDownloadUrl(request, response, db, pathParts[1], pathParts[3]);
+      return;
+    }
+
+    if (
+      request.method === "POST" &&
+      pathParts[0] === "trips" &&
+      pathParts[2] === "documents" &&
+      pathParts[4] === "status" &&
+      pathParts.length === 5
+    ) {
+      await handleUpdateDocumentStatus(request, response, db, pathParts[1], pathParts[3]);
       return;
     }
 
@@ -857,7 +1621,7 @@ const server = createServer(async (request, response) => {
       return;
     }
 
-    if (request.method === "PUT" && pathParts[0] === "uploads" && pathParts.length === 2) {
+    if ((request.method === "PUT" || request.method === "POST") && pathParts[0] === "uploads" && pathParts.length === 2) {
       await handleUpload(request, response, db, pathParts[1]);
       return;
     }
@@ -885,12 +1649,31 @@ const server = createServer(async (request, response) => {
     }
 
     sendError(response, Number.isFinite(statusCode) ? statusCode : 500, message, undefined, requestId);
+  } finally {
+    releaseWriteLock?.();
   }
 });
 
-await ensureStorage();
-server.listen(port, "0.0.0.0", () => {
-  const fingerprint = createHash("sha256").update(dbPath).digest("hex").slice(0, 8);
-  console.log(`Casa Forte local API running on http://0.0.0.0:${port}`);
-  console.log(`Data directory: ${dataDir} (${fingerprint})`);
-});
+export const startLocalServer = async () => {
+  await ensureStorage();
+  await new Promise<void>((resolveListen, rejectListen) => {
+    server.once("error", rejectListen);
+    server.listen(port, host, () => {
+      server.off("error", rejectListen);
+      resolveListen();
+    });
+  });
+
+  const address = server.address();
+  const actualPort = address && typeof address === "object" ? address.port : port;
+  console.log(`Casa Forte local API running on http://${host}:${actualPort}`);
+  if (configuredPublicBaseUrl) {
+    console.log(`Public base URL: ${configuredPublicBaseUrl}`);
+  }
+  return server;
+};
+
+const invokedFile = process.argv[1] ? pathToFileURL(resolve(process.argv[1])).href : "";
+if (import.meta.url === invokedFile) {
+  await startLocalServer();
+}

@@ -33,6 +33,7 @@ const getContextString = (scope: Construct, key: string) => {
 export type CasaForteTravelStackProps = StackProps & {
   stage: string;
   allowedOrigins: string[];
+  requireDocumentReview?: boolean;
 };
 
 export class CasaForteTravelStack extends Stack {
@@ -98,7 +99,12 @@ export class CasaForteTravelStack extends Stack {
       autoDeleteObjects: !isProd,
       cors: [
         {
-          allowedMethods: [s3.HttpMethods.GET, s3.HttpMethods.HEAD, s3.HttpMethods.PUT],
+          allowedMethods: [
+            s3.HttpMethods.GET,
+            s3.HttpMethods.HEAD,
+            s3.HttpMethods.PUT,
+            s3.HttpMethods.POST
+          ],
           allowedOrigins: props.allowedOrigins,
           allowedHeaders: ["*"],
           exposedHeaders: ["ETag"]
@@ -249,7 +255,8 @@ export class CasaForteTravelStack extends Stack {
       TABLE_NAME: table.tableName,
       DOCUMENTS_BUCKET_NAME: documentsBucket.bucketName,
       USER_POOL_ID: userPool.userPoolId,
-      USER_POOL_CLIENT_ID: userPoolClient.userPoolClientId
+      USER_POOL_CLIENT_ID: userPoolClient.userPoolClientId,
+      REQUIRE_DOCUMENT_REVIEW: String(props.requireDocumentReview ?? false)
     };
     const backendDepsLockFilePath = path.join(
       repositoryRoot,
@@ -277,7 +284,7 @@ export class CasaForteTravelStack extends Stack {
         entry: path.join(backendHandlersPath, handlerFileName),
         depsLockFilePath: backendDepsLockFilePath,
         handler: "handler",
-        runtime: lambda.Runtime.NODEJS_20_X,
+        runtime: lambda.Runtime.NODEJS_24_X,
         architecture: lambda.Architecture.ARM_64,
         memorySize: 256,
         timeout: Duration.seconds(12),
@@ -326,10 +333,46 @@ export class CasaForteTravelStack extends Stack {
       "upsertTrip.ts"
     );
 
+    const activationBaseUrl = getContextString(this, "clientActivationBaseUrl");
+    if (activationBaseUrl) {
+      const parsed = new URL(activationBaseUrl);
+      if (parsed.protocol !== "https:" || parsed.origin !== activationBaseUrl || parsed.username || parsed.password) {
+        throw new Error("clientActivationBaseUrl must be an HTTPS origin without credentials or a path.");
+      }
+    }
+    const smtpSecretArn = getContextString(this, "smtpConfigSecretArn");
+    const smtpSecret = smtpSecretArn
+      ? secretsmanager.Secret.fromSecretCompleteArn(this, "SmtpConfigurationSecret", smtpSecretArn)
+      : undefined;
+    const invitationEnvironment = {
+      NODE_ENV: "production",
+      CLIENT_ACTIVATION_BASE_URL: activationBaseUrl ?? "",
+      SMTP_CONFIG_SECRET_ID: smtpSecretArn ?? ""
+    };
     const createUserFunction = createBackendFunction(
       "CreateUserFunction",
       `casa-forte-create-user-${props.stage}`,
-      "createUser.ts"
+      "createUser.ts",
+      invitationEnvironment
+    );
+    (createUserFunction.node.defaultChild as lambda.CfnFunction).addPropertyOverride("Timeout", 45);
+
+    const activateClientFunction = createBackendFunction(
+      "ActivateClientFunction", `casa-forte-activate-client-${props.stage}`, "activateClient.ts",
+      { NODE_ENV: "production" }
+    );
+    const resendClientActivationFunction = createBackendFunction(
+      "ResendClientActivationFunction", `casa-forte-resend-client-activation-${props.stage}`,
+      "resendClientActivation.ts", invitationEnvironment
+    );
+    (resendClientActivationFunction.node.defaultChild as lambda.CfnFunction).addPropertyOverride("Timeout", 45);
+    smtpSecret?.grantRead(createUserFunction);
+    smtpSecret?.grantRead(resendClientActivationFunction);
+
+    const listUsersFunction = createBackendFunction(
+      "ListUsersFunction",
+      `casa-forte-list-users-${props.stage}`,
+      "listUsers.ts"
     );
 
     const listTripDocumentsFunction = createBackendFunction(
@@ -348,6 +391,18 @@ export class CasaForteTravelStack extends Stack {
       "CreateDocumentDownloadUrlFunction",
       `casa-forte-create-document-download-url-${props.stage}`,
       "createDocumentDownloadUrl.ts"
+    );
+
+    const updateDocumentStatusFunction = createBackendFunction(
+      "UpdateDocumentStatusFunction",
+      `casa-forte-update-document-status-${props.stage}`,
+      "updateDocumentStatus.ts"
+    );
+
+    const updateTripTravelDetailsFunction = createBackendFunction(
+      "UpdateTripTravelDetailsFunction",
+      `casa-forte-update-trip-travel-details-${props.stage}`,
+      "updateTripTravelDetails.ts"
     );
 
     const deleteTripDocumentFunction = createBackendFunction(
@@ -413,14 +468,43 @@ export class CasaForteTravelStack extends Stack {
         resources: [table.tableArn]
       })
     );
+    upsertTripFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ["dynamodb:Query"],
+        resources: [`${table.tableArn}/index/GSI1`]
+      })
+    );
 
     createUserFunction.addToRolePolicy(
       new iam.PolicyStatement({
         actions: [
           "cognito-idp:AdminAddUserToGroup",
           "cognito-idp:AdminCreateUser",
+          "cognito-idp:AdminDeleteUser",
           "cognito-idp:AdminSetUserPassword"
         ],
+        resources: [userPool.userPoolArn]
+      })
+    );
+
+    createUserFunction.addToRolePolicy(new iam.PolicyStatement({
+      actions: ["dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:DeleteItem"], resources: [table.tableArn]
+    }));
+    for (const fn of [activateClientFunction, resendClientActivationFunction]) {
+      fn.addToRolePolicy(new iam.PolicyStatement({
+        actions: ["dynamodb:GetItem", "dynamodb:UpdateItem"], resources: [table.tableArn]
+      }));
+      fn.addToRolePolicy(new iam.PolicyStatement({
+        actions: ["cognito-idp:AdminGetUser", "cognito-idp:AdminListGroupsForUser"], resources: [userPool.userPoolArn]
+      }));
+    }
+    activateClientFunction.addToRolePolicy(new iam.PolicyStatement({
+      actions: ["cognito-idp:AdminSetUserPassword", "cognito-idp:AdminUpdateUserAttributes"], resources: [userPool.userPoolArn]
+    }));
+
+    listUsersFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ["cognito-idp:ListUsersInGroup"],
         resources: [userPool.userPoolArn]
       })
     );
@@ -451,6 +535,20 @@ export class CasaForteTravelStack extends Stack {
       })
     );
 
+    updateDocumentStatusFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ["dynamodb:GetItem", "dynamodb:TransactWriteItems"],
+        resources: [table.tableArn]
+      })
+    );
+
+    updateTripTravelDetailsFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ["dynamodb:GetItem", "dynamodb:UpdateItem"],
+        resources: [table.tableArn]
+      })
+    );
+
     deleteTripDocumentFunction.addToRolePolicy(
       new iam.PolicyStatement({
         actions: ["dynamodb:GetItem", "dynamodb:DeleteItem", "dynamodb:PutItem"],
@@ -460,6 +558,7 @@ export class CasaForteTravelStack extends Stack {
 
     documentsBucket.grantPut(createDocumentUploadUrlFunction);
     documentsBucket.grantRead(createDocumentDownloadUrlFunction);
+    documentsBucket.grantRead(updateDocumentStatusFunction);
     documentsBucket.grantDelete(deleteTripDocumentFunction);
     flightAwareApiKeySecret.grantRead(getFlightStatusFunction);
     skyscannerApiKeySecret.grantRead(searchAirportsFunction);
@@ -513,6 +612,9 @@ export class CasaForteTravelStack extends Stack {
       | undefined;
 
     if (defaultStage) {
+      defaultStage.routeSettings = {
+        "POST /auth/activate": { ThrottlingBurstLimit: 10, ThrottlingRateLimit: 5 }
+      };
       defaultStage.accessLogSettings = {
         destinationArn: apiAccessLogGroup.logGroupArn,
         format: JSON.stringify({
@@ -573,6 +675,21 @@ export class CasaForteTravelStack extends Stack {
     );
 
     addJwtRoute(
+      "ListUsersIntegration",
+      "/users",
+      [apigatewayv2.HttpMethod.GET],
+      listUsersFunction
+    );
+    addJwtRoute(
+      "ResendClientActivationIntegration", "/users/{userId}/activation-email",
+      [apigatewayv2.HttpMethod.POST], resendClientActivationFunction
+    );
+    api.addRoutes({
+      path: "/auth/activate", methods: [apigatewayv2.HttpMethod.POST],
+      integration: new integrations.HttpLambdaIntegration("ActivateClientIntegration", activateClientFunction)
+    });
+
+    addJwtRoute(
       "ListTripDocumentsIntegration",
       "/trips/{tripId}/documents",
       [apigatewayv2.HttpMethod.GET],
@@ -591,6 +708,20 @@ export class CasaForteTravelStack extends Stack {
       "/trips/{tripId}/documents/{documentId}/download-url",
       [apigatewayv2.HttpMethod.POST],
       createDocumentDownloadUrlFunction
+    );
+
+    addJwtRoute(
+      "UpdateDocumentStatusIntegration",
+      "/trips/{tripId}/documents/{documentId}/status",
+      [apigatewayv2.HttpMethod.POST],
+      updateDocumentStatusFunction
+    );
+
+    addJwtRoute(
+      "UpdateTripTravelDetailsIntegration",
+      "/trips/{tripId}/documents/{documentId}/extracted-details",
+      [apigatewayv2.HttpMethod.POST],
+      updateTripTravelDetailsFunction
     );
 
     addJwtRoute(

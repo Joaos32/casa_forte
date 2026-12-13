@@ -47,6 +47,14 @@ Authorization: Bearer <cognito-access-token>
 ```
 
 ```http
+POST /trips/{tripId}/documents/{documentId}/status
+Authorization: Bearer <cognito-access-token>
+Content-Type: application/json
+```
+
+Use `{"status":"AVAILABLE"}` to release or `{"status":"ARCHIVED"}` to archive a document. The API enforces role, trip ownership and review policy before changing the status.
+
+```http
 POST /trips/{tripId}/documents/upload-url
 Authorization: Bearer <cognito-access-token>
 Content-Type: application/json
@@ -109,3 +117,13 @@ npm install
 npm run typecheck
 npm run build
 ```
+
+## Servidor local
+
+Clientes novos definem a própria senha por um convite enviado automaticamente por SMTP. Consulte [ativação de clientes](../../docs/client-activation.md) para configurar o remetente, a URL pública, as credenciais de envio e a alternativa AWS. Sem a configuração, o cadastro mostra erro de envio e não cria uma conta com senha definida pelo administrador.
+
+O servidor local escuta somente em loopback (`127.0.0.1`). No primeiro uso, configure `LOCAL_BOOTSTRAP_ADMIN_EMAIL` e `LOCAL_BOOTSTRAP_ADMIN_PASSWORD`; a senha exige pelo menos 12 caracteres, maiuscula, minuscula, numero e simbolo. As contas de demonstracao antigas sao desativadas na migracao sem apagar viagens ou documentos.
+
+Use `LOCAL_PUBLIC_BASE_URL=https://...` somente atras de um proxy TLS local. O proxy deve sobrescrever `X-Real-IP`. `LOCAL_CORS_ORIGINS` aceita uma lista separada por virgulas de origens exatas; wildcard nao e permitido. O padrao permite apenas as origens locais do Vite.
+
+`LOCAL_REQUIRE_DOCUMENT_REVIEW=true` exige que um administrador libere documentos pendentes. Por padrao (`false`), vendedores podem liberar documentos das proprias viagens; arquivar continua restrito a administradores. Upload local usa `POST /uploads/{uploadId}` com `multipart/form-data` e o campo `file`, limitado a 25 MiB.

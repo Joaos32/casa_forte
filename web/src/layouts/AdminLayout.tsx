@@ -16,7 +16,7 @@ import { useAuth } from "../App";
 const NAV_ITEMS = [
   { to: "/admin", label: "Dashboard", icon: LayoutDashboard, end: true },
   { to: "/admin/trips", label: "Viagens", icon: MapPin, end: false },
-  { to: "/admin/clients", label: "Clientes", icon: Users, end: false },
+  { to: "/admin/clients", label: "Clientes", icon: Users, end: false, adminOnly: true },
   { to: "/admin/sellers", label: "Vendedores", icon: UserRound, end: false, adminOnly: true },
 ];
 
@@ -41,7 +41,7 @@ export default function AdminLayout() {
           </div>
           <div>
             <p className="text-xs font-extrabold text-ink leading-none">Casa Forte</p>
-            <p className="text-[10px] font-bold text-muted leading-none mt-0.5">Admin</p>
+            <p className="text-[10px] font-bold text-muted leading-none mt-0.5">Painel</p>
           </div>
         </div>
         {onClose && (
@@ -67,7 +67,7 @@ export default function AdminLayout() {
       </div>
 
       {/* Nav */}
-      <nav className="flex-1 px-3 py-4 space-y-0.5 overflow-y-auto">
+      <nav className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 py-4 space-y-0.5">
         {NAV_ITEMS.filter((item) => !item.adminOnly || auth?.mode === "admin").map(({ to, label, icon: Icon, end }) => (
           <NavLink
             key={to}
@@ -94,24 +94,26 @@ export default function AdminLayout() {
 
       {/* Footer */}
       <div className="px-3 py-3 border-t border-line space-y-0.5">
-        <NavLink
-          className={({ isActive }) =>
-            `flex items-center gap-3 w-full px-3 py-2.5 rounded-lg text-sm font-bold transition-all ${
-              isActive
-                ? "bg-wine text-gold shadow-sm"
-                : "text-muted hover:bg-beige hover:text-ink"
-            }`
-          }
-          onClick={onClose}
-          to="/admin/settings"
-        >
-          {({ isActive }) => (
-            <>
-              <Settings className={`w-4 h-4 ${isActive ? "text-gold" : ""}`} />
-              Configurações
-            </>
-          )}
-        </NavLink>
+        {auth?.mode === "admin" ? (
+          <NavLink
+            className={({ isActive }) =>
+              `flex items-center gap-3 w-full px-3 py-2.5 rounded-lg text-sm font-bold transition-all ${
+                isActive
+                  ? "bg-wine text-gold shadow-sm"
+                  : "text-muted hover:bg-beige hover:text-ink"
+              }`
+            }
+            onClick={onClose}
+            to="/admin/settings"
+          >
+            {({ isActive }) => (
+              <>
+                <Settings className={`w-4 h-4 ${isActive ? "text-gold" : ""}`} />
+                Configurações
+              </>
+            )}
+          </NavLink>
+        ) : null}
         <button
           onClick={handleLogout}
           className="flex items-center gap-3 w-full px-3 py-2.5 rounded-lg text-sm font-bold text-muted hover:bg-beige hover:text-burgundy transition-all"
@@ -124,7 +126,7 @@ export default function AdminLayout() {
   );
 
   return (
-    <div className="flex h-screen overflow-hidden bg-beige">
+    <div className="flex h-screen supports-[height:100dvh]:h-dvh min-h-0 overflow-hidden bg-beige pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)]">
       {/* Sidebar — desktop */}
       <aside className="hidden lg:flex w-60 flex-col bg-cream border-r border-line shadow-card flex-shrink-0">
         <SidebarContent />
@@ -137,14 +139,14 @@ export default function AdminLayout() {
             className="absolute inset-0 bg-ink/40 backdrop-blur-sm"
             onClick={() => setMobileOpen(false)}
           />
-          <aside className="absolute left-0 top-0 bottom-0 w-64 bg-cream flex flex-col shadow-hero">
+          <aside className="absolute bottom-0 left-0 top-0 flex min-h-0 w-64 flex-col overflow-hidden bg-cream pb-[env(safe-area-inset-bottom)] pt-[env(safe-area-inset-top)] shadow-hero">
             <SidebarContent onClose={() => setMobileOpen(false)} />
           </aside>
         </div>
       )}
 
       {/* Main */}
-      <div className="flex-1 flex flex-col min-w-0 overflow-hidden">
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
         {/* Top bar */}
         <header className="flex items-center justify-between px-6 py-3.5 bg-cream border-b border-line flex-shrink-0">
           <div className="flex items-center gap-3">
@@ -163,7 +165,7 @@ export default function AdminLayout() {
           </div>
         </header>
 
-        <main className="flex-1 overflow-y-auto">
+        <main className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
           <Outlet />
         </main>
       </div>

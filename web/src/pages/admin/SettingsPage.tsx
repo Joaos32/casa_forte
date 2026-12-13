@@ -26,7 +26,6 @@ type SettingsState = {
   notifyClientOnTripChange: boolean;
   flightAlertsEnabled: boolean;
   requireDocumentReview: boolean;
-  sellerCanManageDocuments: boolean;
 };
 
 const defaultSettings: SettingsState = {
@@ -41,7 +40,6 @@ const defaultSettings: SettingsState = {
   notifyClientOnTripChange: true,
   flightAlertsEnabled: true,
   requireDocumentReview: false,
-  sellerCanManageDocuments: true,
 };
 
 const documentStatuses: Array<{ value: TravelDocument["status"]; label: string }> = [
@@ -124,9 +122,13 @@ export default function AdminSettings() {
 
   const dirtySummary = useMemo(
     () => [
-      settings.notifyClientOnDocument ? "Documentos notificam clientes" : "Documentos sem aviso",
-      settings.flightAlertsEnabled ? "Alertas de voo ativos" : "Alertas de voo pausados",
-      settings.sellerCanManageDocuments ? "Vendedor gerencia documentos" : "Documentos só para admin",
+      settings.notifyClientOnDocument
+        ? "Preferência local de aviso ativa"
+        : "Preferência local de aviso inativa",
+      settings.flightAlertsEnabled
+        ? "Preferência local de alertas ativa"
+        : "Preferência local de alertas inativa",
+      "Permissões de acesso aplicadas pelo perfil no servidor",
     ],
     [settings]
   );
@@ -156,6 +158,20 @@ export default function AdminSettings() {
     setSavedMessage("Configurações restauradas.");
   };
 
+  if (auth?.mode !== "admin") {
+    return (
+      <div className="p-4 lg:p-8">
+        <div className="card max-w-xl p-6">
+          <ShieldCheck className="h-8 w-8 text-burgundy" />
+          <h1 className="mt-4 text-2xl font-black text-ink">Acesso restrito</h1>
+          <p className="mt-2 text-sm font-semibold leading-6 text-muted">
+            Somente administradores podem consultar as configurações da operação.
+          </p>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="p-4 lg:p-8">
       <div className="mb-6 flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
@@ -165,7 +181,7 @@ export default function AdminSettings() {
           </p>
           <h1 className="mt-1 text-3xl font-black text-ink">Configurações</h1>
           <p className="mt-2 max-w-2xl text-sm font-semibold leading-6 text-muted">
-            Ajustes de operação, atendimento, documentos e comunicações do portal.
+            Preferências deste navegador. As permissões de acesso são definidas pelo perfil e verificadas pelo servidor.
           </p>
         </div>
 
@@ -189,6 +205,40 @@ export default function AdminSettings() {
           {savedMessage}
         </div>
       ) : null}
+
+      <section className="card mb-5 p-5">
+        <div className="mb-4 flex items-center gap-3">
+          <span className="icon-tile">
+            <ShieldCheck className="h-5 w-5" />
+          </span>
+          <div>
+            <h2 className="text-lg font-black text-ink">Funções por perfil</h2>
+            <p className="mt-1 text-xs font-semibold text-muted">
+              O servidor valida cada acesso antes de entregar ou alterar dados.
+            </p>
+          </div>
+        </div>
+        <div className="grid gap-3 lg:grid-cols-3">
+          <article className="rounded-2xl border border-burgundy/15 bg-burgundy/5 p-4">
+            <h3 className="text-sm font-black text-burgundy">Administrador</h3>
+            <p className="mt-2 text-xs font-semibold leading-5 text-muted">
+              Consulta e cria contas de clientes e vendedores, gerencia todas as viagens e documentos, cadastra destinos e revisa as informações.
+            </p>
+          </article>
+          <article className="rounded-2xl border border-line bg-cream p-4">
+            <h3 className="text-sm font-black text-ink">Vendedor</h3>
+            <p className="mt-2 text-xs font-semibold leading-5 text-muted">
+              Gerencia viagens e documentos somente da própria carteira. Não administra contas nem configurações globais.
+            </p>
+          </article>
+          <article className="rounded-2xl border border-pine/15 bg-pine/5 p-4">
+            <h3 className="text-sm font-black text-pine">Cliente</h3>
+            <p className="mt-2 text-xs font-semibold leading-5 text-muted">
+              Consulta apenas as próprias viagens, destinos e documentos liberados, e acessa o atendimento.
+            </p>
+          </article>
+        </div>
+      </section>
 
       <div className="mb-5 grid gap-3 md:grid-cols-3">
         {dirtySummary.map((item) => (
@@ -292,22 +342,19 @@ export default function AdminSettings() {
             <div className="mt-4 grid gap-3">
               <ToggleRow
                 checked={settings.notifyClientOnDocument}
-                description="Envia aviso quando um novo arquivo for liberado."
-                label="Avisar cliente sobre documento"
+                description="Preferência salva neste navegador; o envio de notificações ainda não está integrado."
+                label="Preferir aviso sobre documento"
                 onChange={(value) => updateSettings("notifyClientOnDocument", value)}
               />
               <ToggleRow
                 checked={settings.requireDocumentReview}
-                description="Mantém arquivos pendentes até validação operacional."
-                label="Exigir revisão antes de liberar"
+                description="Sugere deixar novos arquivos pendentes neste navegador. A exigência efetiva depende da configuração central do serviço."
+                label="Sugerir revisão antes de liberar"
                 onChange={(value) => updateSettings("requireDocumentReview", value)}
               />
-              <ToggleRow
-                checked={settings.sellerCanManageDocuments}
-                description="Permite que vendedores anexem e baixem arquivos das viagens."
-                label="Vendedor pode gerenciar documentos"
-                onChange={(value) => updateSettings("sellerCanManageDocuments", value)}
-              />
+              <p className="rounded-2xl border border-line bg-cream p-4 text-xs font-semibold leading-5 text-muted">
+                Vendedores podem gerenciar documentos das viagens atribuídas. A revisão obrigatória para liberar arquivos é uma política do servidor, não alterada por estas preferências locais.
+              </p>
             </div>
           </SettingsSection>
         </div>
@@ -317,14 +364,14 @@ export default function AdminSettings() {
             <div className="space-y-3">
               <ToggleRow
                 checked={settings.notifyClientOnTripChange}
-                description="Avisa quando datas, status ou destino mudarem."
-                label="Mudanças de viagem"
+                description="Preferência salva neste navegador; o envio de notificações ainda não está integrado."
+                label="Preferir aviso de mudanças"
                 onChange={(value) => updateSettings("notifyClientOnTripChange", value)}
               />
               <ToggleRow
                 checked={settings.flightAlertsEnabled}
-                description="Mantém alertas de horário, portão e cancelamento ativos."
-                label="Alertas de voo"
+                description="Preferência salva neste navegador; alertas automáticos de voo ainda não estão integrados."
+                label="Preferir alertas de voo"
                 onChange={(value) => updateSettings("flightAlertsEnabled", value)}
               />
             </div>

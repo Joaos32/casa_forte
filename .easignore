@@ -1,0 +1,34 @@
+# Only the independent mobile package is needed by EAS Build.
+/*
+!/mobile/
+
+# Keep local configuration, dependencies and generated files out of the archive.
+# These exclusions mirror .gitignore because EAS replaces it with this file.
+node_modules/
+.npm-cache/
+.gradle/
+AndroidSdk/
+AndroidSdkLocal/
+.git-backup-before-root-import/
+dist/
+build/
+web/public/ocr/
+cdk.out/
+synth-output.txt
+.expo/
+.expo-export-test/
+.gradle-home/
+backend/local-data/
+.env
+.env.*
+!.env.example
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+.DS_Store
+Thumbs.db
+.vscode/
+.git/
+.tmp/
+coverage/

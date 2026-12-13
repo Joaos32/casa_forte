@@ -9,7 +9,13 @@ import {
 } from "react";
 import { MOCK_DOCUMENTS, MOCK_TRIPS } from "../mock";
 import { portalApi } from "../services/portalApi";
-import type { AuthState, TravelDocument, Trip } from "../types";
+import type {
+  AuthState,
+  ExtractableTravelDocumentType,
+  TravelDocument,
+  Trip,
+  TripTravelDetails,
+} from "../types";
 import { downloadTravelDocument } from "../utils/browserActions";
 
 const STORAGE_KEY = "casa-forte-portal-data-v1";
@@ -29,9 +35,19 @@ type PortalDataContextType = PortalDataState & {
   error?: string;
   isLoading: boolean;
   isRemote: boolean;
+  isAdmin: boolean;
   refresh: () => Promise<void>;
   upsertTrip: (trip: UpsertTripInput) => Promise<Trip>;
   addDocument: (document: NewTravelDocument) => Promise<TravelDocument>;
+  updateTripTravelDetails: (
+    document: TravelDocument,
+    documentType: ExtractableTravelDocumentType,
+    fields: TripTravelDetails,
+  ) => Promise<void>;
+  updateDocumentStatus: (
+    document: TravelDocument,
+    status: "AVAILABLE" | "ARCHIVED"
+  ) => Promise<TravelDocument>;
   removeDocument: (documentId: string) => Promise<void>;
   downloadDocument: (document: TravelDocument, trip?: Trip) => Promise<void>;
 };
@@ -65,9 +81,6 @@ const loadInitialState = (): PortalDataState => {
   }
 };
 
-const getRemoteUploadStatus = (status: TravelDocument["status"]) =>
-  status === "AVAILABLE" ? "AVAILABLE" : "PENDING_UPLOAD";
-
 const openSignedUrl = (url: string) => {
   const anchor = document.createElement("a");
   anchor.href = url;
@@ -92,6 +105,7 @@ export const PortalDataProvider = ({
   const [error, setError] = useState<string | undefined>();
   const accessToken = auth?.accessToken;
   const isRemote = Boolean(accessToken);
+  const isAdmin = auth?.mode === "admin";
 
   const refresh = useCallback(async () => {
     if (!accessToken) {
@@ -140,6 +154,7 @@ export const PortalDataProvider = ({
       error,
       isLoading,
       isRemote,
+      isAdmin,
       refresh,
       upsertTrip: async (trip) => {
         if (accessToken) {
@@ -197,7 +212,6 @@ export const PortalDataProvider = ({
               documentType: document.documentType,
               contentType: "application/pdf",
               sizeBytes: document.uploadFile.size,
-              status: getRemoteUploadStatus(document.status),
             }
           );
 
@@ -207,6 +221,28 @@ export const PortalDataProvider = ({
             ...current,
             documents: [remoteDocument, ...current.documents],
           }));
+
+          if (document.status !== "PENDING_UPLOAD") {
+            try {
+              const updatedDocument = await portalApi.updateDocumentStatus(
+                accessToken,
+                remoteDocument.tripId,
+                remoteDocument.documentId,
+                document.status
+              );
+              setState((current) => ({
+                ...current,
+                documents: current.documents.map((candidate) =>
+                  candidate.documentId === updatedDocument.documentId ? updatedDocument : candidate
+                ),
+              }));
+              return updatedDocument;
+            } catch {
+              // Keep the attachment in the review queue when a requested status cannot be applied.
+              // The caller can retain the extracted fields in memory and apply them after approval.
+              return remoteDocument;
+            }
+          }
 
           return remoteDocument;
         }
@@ -223,6 +259,62 @@ export const PortalDataProvider = ({
         }));
 
         return nextDocument;
+      },
+      updateTripTravelDetails: async (document, documentType, fields) => {
+        if (document.status !== "AVAILABLE" || document.documentType !== documentType) {
+          throw new Error("O documento precisa estar liberado e corresponder ao serviço selecionado.");
+        }
+
+        if (accessToken) {
+          const savedTrip = await portalApi.updateTripTravelDetails(
+            accessToken,
+            document,
+            documentType,
+            fields,
+          );
+
+          setState((current) => ({
+            ...current,
+            trips: current.trips.map((trip) =>
+              trip.tripId === savedTrip.tripId ? savedTrip : trip
+            ),
+          }));
+          return;
+        }
+
+        setState((current) => ({
+          ...current,
+          trips: current.trips.map((trip) =>
+            trip.tripId === document.tripId
+              ? { ...trip, ...fields, updatedAt: new Date().toISOString() }
+              : trip
+          ),
+        }));
+      },
+      updateDocumentStatus: async (document, status) => {
+        let updatedDocument: TravelDocument = {
+          ...document,
+          status,
+          updatedAt: new Date().toISOString(),
+        };
+
+        if (accessToken) {
+          updatedDocument = await portalApi.updateDocumentStatus(
+            accessToken,
+            document.tripId,
+            document.documentId,
+            status
+          );
+        }
+
+        setState((current) => ({
+          ...current,
+          documents: current.documents.map((candidate) =>
+            candidate.documentId === document.documentId ? updatedDocument : candidate
+          ),
+        }));
+
+        return updatedDocument;
       },
       removeDocument: async (documentId) => {
         const currentDocument = state.documents.find((document) => document.documentId === documentId);
@@ -250,7 +342,7 @@ export const PortalDataProvider = ({
         downloadTravelDocument(document, trip);
       },
     }),
-    [accessToken, error, isLoading, isRemote, refresh, state]
+    [accessToken, error, isAdmin, isLoading, isRemote, refresh, state]
   );
 
   return <PortalDataContext.Provider value={value}>{children}</PortalDataContext.Provider>;

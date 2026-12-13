@@ -1,5 +1,18 @@
 import { env } from "../config/env";
-import type { AuthMode, TravelDocument, Trip, TripStatus } from "../types";
+import type {
+  ActivateClientInput,
+  ActivateClientResult,
+  InviteClientInput,
+  ResendActivationResult,
+} from "./generated/clientActivation";
+import type {
+  AuthMode,
+  ExtractableTravelDocumentType,
+  TravelDocument,
+  Trip,
+  TripStatus,
+  TripTravelDetails,
+} from "../types";
 
 type ApiResponse<T> = {
   success: boolean;
@@ -27,15 +40,17 @@ type RemoteDocument = {
 };
 
 type SignedUrl = {
-  method: "GET" | "PUT";
+  method: "GET" | "PUT" | "POST";
   url: string;
   expiresAt: string;
   headers?: Record<string, string>;
+  fields?: Record<string, string>;
 };
 
 type UpsertTripInput = Omit<Trip, "tripId"> & { tripId?: string };
 
 export type PortalUserRole = "CLIENT" | "SELLER" | "ADMIN";
+export type ManagedPortalUserRole = Extract<PortalUserRole, "CLIENT" | "SELLER">;
 
 export type CreatedPortalUser = {
   userId: string;
@@ -45,6 +60,7 @@ export type CreatedPortalUser = {
   role: PortalUserRole;
   mode: AuthMode;
   active: boolean;
+  passwordSetupRequired?: boolean;
   createdAt: string;
 };
 
@@ -54,7 +70,7 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null;
 
 const apiRequest = async <T>(
-  accessToken: string,
+  accessToken: string | undefined,
   path: string,
   options: RequestInit = {}
 ): Promise<T> => {
@@ -62,7 +78,7 @@ const apiRequest = async <T>(
     ...options,
     headers: {
       "content-type": "application/json",
-      authorization: `Bearer ${accessToken}`,
+      ...(accessToken ? { authorization: `Bearer ${accessToken}` } : {}),
       ...options.headers,
     },
   });
@@ -108,6 +124,9 @@ const mapTrip = (trip: RemoteTrip): Trip => {
     destination,
     imageKey,
     destinationImageKey: trip.destinationImageKey,
+    touristDestinations: Array.isArray(trip.touristDestinations)
+      ? trip.touristDestinations
+      : [],
     imageUrl: trip.imageUrl,
     airportName: trip.airportName,
     airline: trip.airline,
@@ -117,11 +136,35 @@ const mapTrip = (trip: RemoteTrip): Trip => {
     seat: trip.seat,
     boardingGate: trip.boardingGate,
     flightStatus: trip.flightStatus,
+    flightLocator: trip.flightLocator,
+    flightSegments: Array.isArray(trip.flightSegments) ? trip.flightSegments : undefined,
+    carryOnBaggage: trip.carryOnBaggage,
+    checkedBaggage: trip.checkedBaggage,
     hotelName: trip.hotelName,
+    hotelAddress: trip.hotelAddress,
+    hotelPhone: trip.hotelPhone,
+    hotelReservationCode: trip.hotelReservationCode,
+    hotelRoomType: trip.hotelRoomType,
+    hotelRoomCount: trip.hotelRoomCount,
     roomNumber: trip.roomNumber,
     floor: trip.floor,
     checkInDate: trip.checkInDate,
+    checkInTime: trip.checkInTime,
     checkOutDate: trip.checkOutDate,
+    checkOutTime: trip.checkOutTime,
+    insuranceProvider: trip.insuranceProvider,
+    insurancePlan: trip.insurancePlan,
+    insuranceStartDate: trip.insuranceStartDate,
+    insuranceEndDate: trip.insuranceEndDate,
+    insuranceEmergencyPhone: trip.insuranceEmergencyPhone,
+    insuranceCoverageSummary: trip.insuranceCoverageSummary,
+    transferProvider: trip.transferProvider,
+    transferDate: trip.transferDate,
+    transferTime: trip.transferTime,
+    transferPickupLocation: trip.transferPickupLocation,
+    transferDropoffLocation: trip.transferDropoffLocation,
+    transferContact: trip.transferContact,
+    transferReference: trip.transferReference,
     startDate: asText(trip.startDate, new Date().toISOString().slice(0, 10)),
     endDate: asText(trip.endDate, new Date().toISOString().slice(0, 10)),
     status: asTripStatus(trip.status),
@@ -145,9 +188,62 @@ const mapDocument = (document: RemoteDocument): TravelDocument => ({
 });
 
 export const portalApi = {
+  async listUsers(
+    accessToken: string,
+    role: ManagedPortalUserRole,
+  ): Promise<CreatedPortalUser[]> {
+    const users: CreatedPortalUser[] = [];
+    const seenCursors = new Set<string>();
+    let nextToken: string | undefined;
+
+    do {
+      const query = new URLSearchParams({ role, limit: "50" });
+      if (nextToken) query.set("nextToken", nextToken);
+
+      const data = await apiRequest<{
+        users?: CreatedPortalUser[];
+        nextToken?: string;
+      }>(accessToken, `/users?${query.toString()}`);
+
+      if (!Array.isArray(data.users)) {
+        throw new Error("A API retornou uma lista de usuários inválida.");
+      }
+      users.push(...data.users);
+      nextToken = data.nextToken;
+
+      if (nextToken && seenCursors.has(nextToken)) {
+        throw new Error("A API retornou um cursor de usuários repetido.");
+      }
+      if (nextToken) seenCursors.add(nextToken);
+    } while (nextToken);
+
+    return users;
+  },
+
   async listTrips(accessToken: string): Promise<Trip[]> {
-    const data = await apiRequest<{ trips?: RemoteTrip[] }>(accessToken, "/trips?limit=50");
-    return Array.isArray(data.trips) ? data.trips.map(mapTrip) : [];
+    const trips: Trip[] = [];
+    const seenCursors = new Set<string>();
+    let nextToken: string | undefined;
+
+    do {
+      const query = new URLSearchParams({ limit: "50" });
+      if (nextToken) query.set("nextToken", nextToken);
+
+      const data = await apiRequest<{
+        trips?: RemoteTrip[];
+        nextToken?: string;
+      }>(accessToken, `/trips?${query.toString()}`);
+
+      if (Array.isArray(data.trips)) trips.push(...data.trips.map(mapTrip));
+      nextToken = data.nextToken;
+
+      if (nextToken && seenCursors.has(nextToken)) {
+        throw new Error("A API retornou um cursor de viagens repetido.");
+      }
+      if (nextToken) seenCursors.add(nextToken);
+    } while (nextToken);
+
+    return trips;
   },
 
   async listDocumentsForTrip(accessToken: string, tripId: string): Promise<TravelDocument[]> {
@@ -181,6 +277,28 @@ export const portalApi = {
     return mapTrip(isRecord(data.trip) ? data.trip : payload);
   },
 
+  async updateTripTravelDetails(
+    accessToken: string,
+    document: TravelDocument,
+    documentType: ExtractableTravelDocumentType,
+    fields: TripTravelDetails,
+  ): Promise<Trip> {
+    const data = await apiRequest<{ trip?: RemoteTrip }>(
+      accessToken,
+      `/trips/${encodeURIComponent(document.tripId)}/documents/${encodeURIComponent(document.documentId)}/extracted-details`,
+      {
+        method: "POST",
+        body: JSON.stringify({ documentType, fields }),
+      },
+    );
+
+    if (!isRecord(data.trip)) {
+      throw new Error("A API não retornou os dados atualizados da viagem.");
+    }
+
+    return mapTrip(data.trip);
+  },
+
   async createDocumentUploadUrl(
     accessToken: string,
     input: {
@@ -189,7 +307,6 @@ export const portalApi = {
       documentType: string;
       contentType: "application/pdf";
       sizeBytes: number;
-      status: "PENDING_UPLOAD" | "AVAILABLE";
     }
   ) {
     const { tripId, ...payload } = input;
@@ -212,15 +329,46 @@ export const portalApi = {
   },
 
   async uploadToSignedUrl(upload: SignedUrl, file: File) {
-    const response = await fetch(upload.url, {
-      method: upload.method,
-      headers: upload.headers ?? { "content-type": "application/pdf" },
-      body: file,
-    });
+    let response: Response;
+
+    if (upload.method === "POST") {
+      const formData = new FormData();
+      Object.entries(upload.fields ?? {}).forEach(([key, value]) => formData.append(key, value));
+      formData.append("file", file);
+      response = await fetch(upload.url, { method: "POST", body: formData });
+    } else {
+      response = await fetch(upload.url, {
+        method: upload.method,
+        headers: upload.headers ?? { "content-type": "application/pdf" },
+        body: file,
+      });
+    }
 
     if (!response.ok) {
       throw new Error("Nao foi possivel enviar o PDF para o S3.");
     }
+  },
+
+  async updateDocumentStatus(
+    accessToken: string,
+    tripId: string,
+    documentId: string,
+    status: "AVAILABLE" | "ARCHIVED"
+  ): Promise<TravelDocument> {
+    const data = await apiRequest<{ document?: RemoteDocument }>(
+      accessToken,
+      `/trips/${encodeURIComponent(tripId)}/documents/${encodeURIComponent(documentId)}/status`,
+      {
+        method: "POST",
+        body: JSON.stringify({ status }),
+      }
+    );
+
+    if (!data.document) {
+      throw new Error("Resposta de atualizacao sem dados do documento.");
+    }
+
+    return mapDocument(data.document);
   },
 
   async createDocumentDownloadUrl(accessToken: string, tripId: string, documentId: string) {
@@ -256,14 +404,14 @@ export const portalApi = {
 
   async createUser(
     accessToken: string,
-    input: {
+    input: InviteClientInput | {
       name: string;
       email: string;
       password: string;
-      role: PortalUserRole;
+      role: Exclude<PortalUserRole, "CLIENT">;
     }
   ): Promise<CreatedPortalUser> {
-    const data = await apiRequest<{ user?: CreatedPortalUser }>(accessToken, "/users", {
+    const data = await apiRequest<{ user?: CreatedPortalUser; invitationSent?: boolean }>(accessToken, "/users", {
       method: "POST",
       body: JSON.stringify(input),
     });
@@ -272,6 +420,25 @@ export const portalApi = {
       throw new Error("Resposta de criacao de usuario sem dados do usuario.");
     }
 
+    if (input.role === "CLIENT" && data.invitationSent !== true) {
+      throw new Error("Não foi possível confirmar o envio do convite ao cliente.");
+    }
+
     return data.user;
+  },
+
+  async resendActivationEmail(accessToken: string, userId: string): Promise<void> {
+    const data = await apiRequest<ResendActivationResult>(
+      accessToken, `/users/${encodeURIComponent(userId)}/activation-email`,
+      { method: "POST", body: "{}" }
+    );
+    if (data.sent !== true) throw new Error("Não foi possível confirmar o envio do convite.");
+  },
+
+  async activateClient(input: ActivateClientInput): Promise<void> {
+    const data = await apiRequest<ActivateClientResult>(undefined, "/auth/activate", {
+      method: "POST", body: JSON.stringify(input),
+    });
+    if (data.activated !== true) throw new Error("Não foi possível confirmar a ativação da conta.");
   },
 };

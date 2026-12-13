@@ -42,7 +42,7 @@ export default function ClientProfile() {
   const userPhone = "(81) 99999-1234";
 
   return (
-    <div className="w-full px-4 py-6 pb-24 lg:px-8 lg:py-8 xl:px-10 2xl:px-12">
+    <div className="w-full px-4 py-6 lg:px-8 lg:py-8 xl:px-10 2xl:px-12">
       <div className="mb-6">
         <p className="text-xs font-extrabold uppercase tracking-wide text-muted">Conta</p>
         <h1 className="mt-1 text-3xl font-black text-ink">Perfil</h1>

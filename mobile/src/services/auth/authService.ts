@@ -1,9 +1,8 @@
 import { Amplify } from "aws-amplify";
-import { fetchAuthSession, signIn, signOut, getCurrentUser } from "aws-amplify/auth";
+import { confirmSignIn, fetchAuthSession, signIn, signOut, getCurrentUser } from "aws-amplify/auth";
 import * as SecureStore from "expo-secure-store";
 import { env } from "@config/env";
 
-let activeDemoUser: { username: string; userId: string } | null = null;
 const localSessionKey = "casa_forte_local_session_v1";
 
 type LocalSession = {
@@ -13,6 +12,7 @@ type LocalSession = {
   user: {
     username: string;
     userId: string;
+    role?: "CLIENT" | "SELLER" | "ADMIN";
   };
 };
 
@@ -27,6 +27,7 @@ type LocalLoginResponse = {
       email?: string;
       username?: string;
       userId?: string;
+      role?: "CLIENT" | "SELLER" | "ADMIN";
     };
   };
   error?: {
@@ -34,25 +35,31 @@ type LocalLoginResponse = {
   };
 };
 
-const isPlaceholder = (value: string) =>
-  value.includes("xxxxxxxx") || value.includes("example.com");
+export type MobileAuthRole = "ADMIN" | "SELLER" | "CLIENT";
 
-const getDemoCredentialMatch = (input: SignInInput) => {
-  const username = input.username.trim().toLowerCase();
-  const demoUsers = [
-    ...(env.demoUsers ?? []),
-    ...(env.demoUser?.enabled ? [env.demoUser] : [])
-  ];
+const isMobileAuthRole = (value: unknown): value is MobileAuthRole =>
+  value === "ADMIN" || value === "SELLER" || value === "CLIENT";
 
-  return demoUsers.find(
-    (user) => username === user.username.toLowerCase() && input.password === user.password
-  );
+const getRoleFromGroups = (groups: unknown): MobileAuthRole | undefined => {
+  const groupNames = Array.isArray(groups)
+    ? groups.filter((group): group is string => typeof group === "string")
+    : typeof groups === "string"
+      ? [groups]
+      : [];
+
+  if (groupNames.includes("ADMIN")) return "ADMIN";
+  if (groupNames.includes("SELLER")) return "SELLER";
+  if (groupNames.includes("CLIENT")) return "CLIENT";
+  return undefined;
 };
+
+const isPlaceholder = (value: string) =>
+  !value.trim() || value.includes("xxxxxxxx") || value.includes("example.com");
 
 const assertAuthConfigured = () => {
   if (isPlaceholder(env.cognitoUserPoolId) || isPlaceholder(env.cognitoUserPoolClientId)) {
     throw new Error(
-      "Configure mobile/src/config/env.ts com os outputs CognitoUserPoolId e CognitoUserPoolClientId do deploy."
+      "Configure EXPO_PUBLIC_COGNITO_USER_POOL_ID e EXPO_PUBLIC_COGNITO_USER_POOL_CLIENT_ID com os outputs do deploy."
     );
   }
 };
@@ -106,16 +113,17 @@ const signInLocal = async (input: SignInInput) => {
     expiresAt: body.data?.expiresAt ?? Date.now() + 7 * 24 * 60 * 60 * 1000,
     user: {
       username: user.username ?? user.email ?? input.username,
-      userId: user.clientId ?? user.userId ?? user.email ?? input.username
+      userId: user.clientId ?? user.userId ?? user.email ?? input.username,
+      role: user.role
     }
   };
 
   await SecureStore.setItemAsync(localSessionKey, JSON.stringify(session));
 
   return {
-    isSignedIn: true,
+    isSignedIn: true as const,
     nextStep: {
-      signInStep: "DONE"
+      signInStep: "DONE" as const
     }
   };
 };
@@ -163,7 +171,7 @@ const signInStepMessages: Record<string, string> = {
   RESET_PASSWORD: "Este acesso precisa redefinir a senha antes de entrar."
 };
 
-const getSignInStepMessage = (step?: string) =>
+export const getSignInStepMessage = (step?: string) =>
   step
     ? signInStepMessages[step] ??
       "Nao foi possivel concluir a entrada automaticamente. Fale com a equipe Casa Forte."
@@ -172,24 +180,7 @@ const getSignInStepMessage = (step?: string) =>
 export const authService = {
   async signIn(input: SignInInput) {
     if (isLocalAuthEnabled()) {
-      activeDemoUser = null;
       return signInLocal(input);
-    }
-
-    const demoUser = getDemoCredentialMatch(input);
-
-    if (demoUser) {
-      activeDemoUser = {
-        username: demoUser.displayName,
-        userId: demoUser.userId ?? `demo-${demoUser.username.toLowerCase()}`
-      };
-
-      return {
-        isSignedIn: true,
-        nextStep: {
-          signInStep: "DONE"
-        }
-      };
     }
 
     assertAuthConfigured();
@@ -200,7 +191,7 @@ export const authService = {
       // Ignore stale or missing sessions before starting a fresh sign-in.
     }
 
-    const output = await signIn({
+    let output = await signIn({
       username: input.username,
       password: input.password,
       options: {
@@ -208,24 +199,43 @@ export const authService = {
       }
     });
 
-    if (!output.isSignedIn) {
-      throw new Error(getSignInStepMessage(output.nextStep?.signInStep));
+    if (
+      !output.isSignedIn &&
+      output.nextStep.signInStep === "CONTINUE_SIGN_IN_WITH_MFA_SELECTION" &&
+      output.nextStep.allowedMFATypes?.includes("TOTP")
+    ) {
+      output = await confirmSignIn({ challengeResponse: "TOTP" });
     }
 
     return output;
   },
 
-  async signOut() {
-    if (isLocalAuthEnabled()) {
-      activeDemoUser = null;
-      await SecureStore.deleteItemAsync(localSessionKey);
-      return;
+  async confirmMfaCode(code: string) {
+    const normalizedCode = code.replace(/\s/g, "");
+
+    if (!/^\d{6}$/.test(normalizedCode)) {
+      throw new Error("Informe o código de seis dígitos do aplicativo autenticador.");
     }
 
-    const shouldSkipRemoteSignOut = Boolean(activeDemoUser);
-    activeDemoUser = null;
+    return confirmSignIn({ challengeResponse: normalizedCode });
+  },
 
-    if (shouldSkipRemoteSignOut) {
+  async signOut() {
+    if (isLocalAuthEnabled()) {
+      const session = await getStoredLocalSession();
+      if (session) {
+        try {
+          await fetch(`${env.apiBaseUrl.replace(/\/+$/, "")}/auth/logout`, {
+            method: "POST",
+            headers: {
+              authorization: `Bearer ${session.accessToken}`
+            }
+          });
+        } catch {
+          // Clear the client session even when the local server cannot be reached.
+        }
+      }
+      await SecureStore.deleteItemAsync(localSessionKey);
       return;
     }
 
@@ -240,26 +250,31 @@ export const authService = {
         throw new Error("Sessao local nao encontrada");
       }
 
-      return session.user;
-    }
+      if (!isMobileAuthRole(session.user.role)) {
+        await authService.signOut();
+        throw new Error("A conta não tem um perfil de acesso válido para o app Casa Forte.");
+      }
 
-    if (activeDemoUser) {
-      return activeDemoUser;
+      return session.user;
     }
 
     assertAuthConfigured();
 
-    return getCurrentUser();
+    const session = await fetchAuthSession();
+    const role = getRoleFromGroups(session.tokens?.accessToken?.payload["cognito:groups"]);
+
+    if (!role) {
+      await authService.signOut();
+      throw new Error("A conta não tem um perfil de acesso válido para o app Casa Forte.");
+    }
+
+    return { ...(await getCurrentUser()), role };
   },
 
   async getAccessToken() {
     if (isLocalAuthEnabled()) {
       const session = await getStoredLocalSession();
       return session?.accessToken ?? null;
-    }
-
-    if (activeDemoUser) {
-      return null;
     }
 
     assertAuthConfigured();
@@ -272,10 +287,6 @@ export const authService = {
     if (isLocalAuthEnabled()) {
       const session = await getStoredLocalSession();
       return session?.idToken ?? session?.accessToken ?? null;
-    }
-
-    if (activeDemoUser) {
-      return null;
     }
 
     assertAuthConfigured();

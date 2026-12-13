@@ -6,10 +6,32 @@ export type TripStatus =
   | "CANCELLED"
   | "BLOCKED";
 
+export type TouristDestination = {
+  destinationId: string;
+  name: string;
+  address: string;
+  latitude?: number;
+  longitude?: number;
+};
+
+export type FlightSegment = {
+  airline?: string;
+  flightNumber?: string;
+  origin?: string;
+  destination?: string;
+  departureDate?: string;
+  departureTime?: string;
+  arrivalDate?: string;
+  arrivalTime?: string;
+  departureTerminal?: string;
+  arrivalTerminal?: string;
+};
+
 export type Trip = {
   tripId: string;
   title?: string;
   destination?: string;
+  touristDestinations?: TouristDestination[];
   destinationImageKey?: string;
   imageKey?: string;
   imageUrl?: string;
@@ -18,14 +40,38 @@ export type Trip = {
   boardingDate?: string;
   boardingTime?: string;
   flightNumber?: string;
+  flightLocator?: string;
+  flightSegments?: FlightSegment[];
+  carryOnBaggage?: string;
+  checkedBaggage?: string;
   seat?: string;
   boardingGate?: string;
   flightStatus?: string;
   roomNumber?: string;
   floor?: string;
   hotelName?: string;
+  hotelAddress?: string;
+  hotelPhone?: string;
+  hotelReservationCode?: string;
+  hotelRoomType?: string;
+  hotelRoomCount?: string;
   checkInDate?: string;
+  checkInTime?: string;
   checkOutDate?: string;
+  checkOutTime?: string;
+  insuranceProvider?: string;
+  insurancePlan?: string;
+  insuranceStartDate?: string;
+  insuranceEndDate?: string;
+  insuranceEmergencyPhone?: string;
+  insuranceCoverageSummary?: string;
+  transferProvider?: string;
+  transferDate?: string;
+  transferTime?: string;
+  transferPickupLocation?: string;
+  transferDropoffLocation?: string;
+  transferContact?: string;
+  transferReference?: string;
   startDate?: string;
   endDate?: string;
   status: TripStatus;

@@ -3,6 +3,8 @@ import { hasRole, type AuthenticatedUser } from "../auth/cognitoAuth.js";
 import { dynamo } from "../data/dynamo.js";
 import { config } from "../shared/config.js";
 import { HttpError } from "../shared/http.js";
+import type { FlightSegment } from "./travelDetails.js";
+import type { TouristDestination } from "./touristDestinations.js";
 
 export type TripStatus =
   | "DRAFT"
@@ -22,6 +24,7 @@ export type Trip = {
   sellerId?: string;
   status: TripStatus;
   destination?: string;
+  touristDestinations?: TouristDestination[];
   destinationImageKey?: string;
   imageUrl?: string;
   imageKey?: string;
@@ -33,11 +36,35 @@ export type Trip = {
   seat?: string;
   boardingGate?: string;
   flightStatus?: string;
+  flightLocator?: string;
+  flightSegments?: FlightSegment[];
+  carryOnBaggage?: string;
+  checkedBaggage?: string;
   roomNumber?: string;
   floor?: string;
   hotelName?: string;
   checkInDate?: string;
   checkOutDate?: string;
+  hotelAddress?: string;
+  hotelPhone?: string;
+  hotelReservationCode?: string;
+  hotelRoomType?: string;
+  hotelRoomCount?: string;
+  checkInTime?: string;
+  checkOutTime?: string;
+  insuranceProvider?: string;
+  insurancePlan?: string;
+  insuranceStartDate?: string;
+  insuranceEndDate?: string;
+  insuranceEmergencyPhone?: string;
+  insuranceCoverageSummary?: string;
+  transferProvider?: string;
+  transferDate?: string;
+  transferTime?: string;
+  transferPickupLocation?: string;
+  transferDropoffLocation?: string;
+  transferContact?: string;
+  transferReference?: string;
   startDate?: string;
   endDate?: string;
   title?: string;
@@ -75,6 +102,7 @@ export const toTripDto = (trip: Trip) => ({
   tripId: trip.tripId,
   title: trip.title,
   destination: trip.destination,
+  touristDestinations: trip.touristDestinations ?? [],
   destinationImageKey: trip.destinationImageKey ?? trip.imageKey,
   imageKey: trip.imageKey ?? trip.destinationImageKey,
   imageUrl: trip.imageUrl,
@@ -86,11 +114,35 @@ export const toTripDto = (trip: Trip) => ({
   seat: trip.seat,
   boardingGate: trip.boardingGate,
   flightStatus: trip.flightStatus,
+  flightLocator: trip.flightLocator,
+  flightSegments: trip.flightSegments,
+  carryOnBaggage: trip.carryOnBaggage,
+  checkedBaggage: trip.checkedBaggage,
   roomNumber: trip.roomNumber,
   floor: trip.floor,
   hotelName: trip.hotelName,
   checkInDate: trip.checkInDate,
   checkOutDate: trip.checkOutDate,
+  hotelAddress: trip.hotelAddress,
+  hotelPhone: trip.hotelPhone,
+  hotelReservationCode: trip.hotelReservationCode,
+  hotelRoomType: trip.hotelRoomType,
+  hotelRoomCount: trip.hotelRoomCount,
+  checkInTime: trip.checkInTime,
+  checkOutTime: trip.checkOutTime,
+  insuranceProvider: trip.insuranceProvider,
+  insurancePlan: trip.insurancePlan,
+  insuranceStartDate: trip.insuranceStartDate,
+  insuranceEndDate: trip.insuranceEndDate,
+  insuranceEmergencyPhone: trip.insuranceEmergencyPhone,
+  insuranceCoverageSummary: trip.insuranceCoverageSummary,
+  transferProvider: trip.transferProvider,
+  transferDate: trip.transferDate,
+  transferTime: trip.transferTime,
+  transferPickupLocation: trip.transferPickupLocation,
+  transferDropoffLocation: trip.transferDropoffLocation,
+  transferContact: trip.transferContact,
+  transferReference: trip.transferReference,
   startDate: trip.startDate,
   endDate: trip.endDate,
   status: trip.status,

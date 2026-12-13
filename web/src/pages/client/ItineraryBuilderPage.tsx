@@ -1282,7 +1282,7 @@ export default function ClientItineraryBuilder() {
   }
 
   return (
-    <div className="w-full px-4 py-5 pb-24 lg:px-8 lg:py-6 xl:px-10 2xl:px-12">
+    <div className="w-full px-4 py-5 lg:px-8 lg:py-6 xl:px-10 2xl:px-12">
       <section className="relative mb-5 min-h-[560px] overflow-hidden rounded-3xl shadow-hero md:min-h-[480px] xl:min-h-[500px]">
         <WorldRouteMap
           destination={destinationRoutePoint}
@@ -1612,7 +1612,7 @@ export default function ClientItineraryBuilder() {
           </section>
         </main>
 
-        <aside className="space-y-5 xl:sticky xl:top-5 xl:self-start">
+        <aside className="space-y-5 xl:sticky xl:top-5 xl:max-h-[calc(100vh-2.5rem)] supports-[height:100dvh]:xl:max-h-[calc(100dvh-2.5rem)] xl:self-start xl:overflow-y-auto xl:overscroll-contain">
           <section className="surface p-4 sm:p-5">
             <div className="mb-4 flex items-center gap-3">
               <span className="icon-tile text-sea">

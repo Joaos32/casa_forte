@@ -9,6 +9,7 @@ import { authenticate, hasRole, type Role } from "../auth/cognitoAuth.js";
 import { cognito } from "../data/cognito.js";
 import { config } from "../shared/config.js";
 import { created, errorResponse, HttpError } from "../shared/http.js";
+import { inviteCognitoClient } from "../services/cognitoClientActivation.js";
 
 const passwordPattern = /^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[^A-Za-z0-9]).{12,}$/;
 
@@ -57,7 +58,11 @@ export const handler = async (event: APIGatewayProxyEventV2) => {
       throw new HttpError(403, "Only administrators can create users");
     }
 
-    const payload = createUserSchema.parse(parseJsonBody(event.body));
+    const input = parseJsonBody(event.body);
+    if (typeof input === "object" && input !== null && "role" in input && input.role === "CLIENT") {
+      return created(await inviteCognitoClient(input), requestId);
+    }
+    const payload = createUserSchema.parse(input);
     const email = payload.email.toLowerCase();
     const createResult = await cognito.send(
       new AdminCreateUserCommand({

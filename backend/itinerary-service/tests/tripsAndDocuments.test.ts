@@ -1,5 +1,6 @@
 import type { APIGatewayProxyEventV2 } from "aws-lambda";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { config } from "../src/shared/config.js";
 
 const mocks = vi.hoisted(() => {
   process.env.TABLE_NAME = "TravelPlatformTable";
@@ -10,6 +11,7 @@ const mocks = vi.hoisted(() => {
 
   return {
     authenticate: vi.fn(),
+    createPresignedPost: vi.fn(),
     dynamoSend: vi.fn(),
     getSignedUrl: vi.fn(),
     s3Send: vi.fn()
@@ -37,6 +39,10 @@ vi.mock("@aws-sdk/s3-request-presigner", () => ({
   getSignedUrl: mocks.getSignedUrl
 }));
 
+vi.mock("@aws-sdk/s3-presigned-post", () => ({
+  createPresignedPost: mocks.createPresignedPost
+}));
+
 const { handler: listTrips } = await import("../src/handlers/listTrips.js");
 const { handler: upsertTrip } = await import("../src/handlers/upsertTrip.js");
 const { handler: listTripDocuments } = await import("../src/handlers/listTripDocuments.js");
@@ -45,6 +51,9 @@ const { handler: createDocumentUploadUrl } = await import(
 );
 const { handler: createDocumentDownloadUrl } = await import(
   "../src/handlers/createDocumentDownloadUrl.js"
+);
+const { handler: updateDocumentStatus } = await import(
+  "../src/handlers/updateDocumentStatus.js"
 );
 const { handler: deleteTripDocument } = await import("../src/handlers/deleteTripDocument.js");
 
@@ -122,12 +131,20 @@ const document = {
 describe("trip and document handlers", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    config.requireDocumentReview = false;
     mocks.authenticate.mockResolvedValue({
       userId: "client_001",
       roles: ["CLIENT"],
       rawClaims: {}
     });
     mocks.getSignedUrl.mockResolvedValue("https://signed.example.com");
+    mocks.createPresignedPost.mockResolvedValue({
+      url: "https://documents.s3.example.com",
+      fields: {
+        key: "tenants/casa-forte/trips/trip_001/documents/doc_001.pdf",
+        Policy: "signed-policy"
+      }
+    });
     mocks.s3Send.mockResolvedValue({});
     mocks.dynamoSend.mockImplementation(async (command: { constructor: { name: string } }) => {
       if (command.constructor.name === "GetCommand") {
@@ -177,6 +194,32 @@ describe("trip and document handlers", () => {
     expect(queryCall?.[0].input.ExpressionAttributeValues[":userPk"]).toBe("USER#client_001");
   });
 
+  it("returns a scoped cursor for the next page of trips", async () => {
+    const key = {
+      PK: "TRIP#trip_001",
+      SK: "META",
+      GSI1PK: "USER#client_001",
+      GSI1SK: "TRIP#2026-09-10#trip_001"
+    };
+    mocks.dynamoSend.mockResolvedValue({ Items: [trip], LastEvaluatedKey: key });
+
+    const firstResponse = await listTrips(baseEvent({ queryStringParameters: { limit: "1" } }));
+    const firstBody = JSON.parse(firstResponse.body ?? "{}");
+    const nextToken = firstBody.data.nextToken as string;
+
+    expect(firstResponse.statusCode).toBe(200);
+    expect(nextToken).toBeTruthy();
+
+    mocks.dynamoSend.mockResolvedValue({ Items: [trip] });
+    const secondResponse = await listTrips(
+      baseEvent({ queryStringParameters: { limit: "1", nextToken } })
+    );
+    const secondQuery = mocks.dynamoSend.mock.calls.at(-1)?.[0];
+
+    expect(secondResponse.statusCode).toBe(200);
+    expect(secondQuery?.input.ExclusiveStartKey).toEqual(key);
+  });
+
   it("lists documents only after validating trip access", async () => {
     mocks.dynamoSend.mockImplementation(async (command: { constructor: { name: string } }) => {
       if (command.constructor.name === "GetCommand") {
@@ -202,6 +245,32 @@ describe("trip and document handlers", () => {
         fileName: "voucher.pdf"
       })
     ]);
+  });
+
+  it("denies a client access to another client's trip documents", async () => {
+    mocks.authenticate.mockResolvedValue({
+      userId: "client_002",
+      roles: ["CLIENT"],
+      rawClaims: {}
+    });
+    mocks.dynamoSend.mockImplementation(async (command: { constructor: { name: string } }) => {
+      if (command.constructor.name === "GetCommand") {
+        return { Item: trip };
+      }
+
+      throw new Error(`Unexpected command ${command.constructor.name}`);
+    });
+
+    const response = await listTripDocuments(
+      baseEvent({ pathParameters: { tripId: "trip_001" } })
+    );
+    const body = JSON.parse(response.body ?? "{}");
+
+    expect(response.statusCode).toBe(403);
+    expect(body.error.message).toBe("User is not allowed to access this trip");
+    expect(mocks.dynamoSend.mock.calls.some(
+      ([command]) => command.constructor.name === "QueryCommand"
+    )).toBe(false);
   });
 
   it("creates a trip for an admin in the shared table", async () => {
@@ -271,6 +340,64 @@ describe("trip and document handlers", () => {
     expect(putCall?.[0].input.Item.GSI2PK).toBe("SELLER#seller_001");
   });
 
+  it("blocks a seller from creating a trip for a client outside their portfolio", async () => {
+    mocks.authenticate.mockResolvedValue({
+      userId: "seller_001",
+      roles: ["SELLER"],
+      rawClaims: {}
+    });
+    mocks.dynamoSend.mockImplementation(async (command: { constructor: { name: string } }) => {
+      if (command.constructor.name === "QueryCommand") {
+        return { Items: [] };
+      }
+
+      throw new Error(`Unexpected command ${command.constructor.name}`);
+    });
+
+    const response = await upsertTrip(
+      baseEvent({
+        body: {
+          title: "Lisboa 2026",
+          destination: "Lisboa",
+          startDate: "2026-10-10",
+          endDate: "2026-10-18",
+          status: "DRAFT",
+          clientId: "unassigned-client"
+        }
+      })
+    );
+    const body = JSON.parse(response.body ?? "{}");
+
+    expect(response.statusCode).toBe(403);
+    expect(body.error.message).toBe("Seller can only create trips for clients in their portfolio");
+  });
+
+  it("blocks a seller from reassigning an existing trip to a different client", async () => {
+    mocks.authenticate.mockResolvedValue({
+      userId: "seller_001",
+      roles: ["SELLER"],
+      rawClaims: {}
+    });
+
+    const response = await upsertTrip(
+      baseEvent({
+        body: {
+          tripId: "trip_001",
+          title: "Paris 2026",
+          destination: "Paris",
+          startDate: "2026-09-10",
+          endDate: "2026-09-18",
+          status: "CONFIRMED",
+          clientId: "client_002"
+        }
+      })
+    );
+    const body = JSON.parse(response.body ?? "{}");
+
+    expect(response.statusCode).toBe(403);
+    expect(body.error.message).toBe("Seller cannot change the client assigned to a trip");
+  });
+
   it("blocks sellers from updating trips assigned to another seller", async () => {
     mocks.authenticate.mockResolvedValue({
       userId: "seller_999",
@@ -328,7 +455,7 @@ describe("trip and document handlers", () => {
         pathParameters: { tripId: "trip_001" },
         body: {
           fileName: "voucher.pdf",
-          documentType: "VOUCHER",
+          documentType: "HOTEL",
           contentType: "application/pdf",
           sizeBytes: 1234,
           status: "AVAILABLE"
@@ -341,11 +468,13 @@ describe("trip and document handlers", () => {
     );
 
     expect(response.statusCode).toBe(201);
-    expect(body.data.upload.url).toBe("https://signed.example.com");
+    expect(body.data.upload.url).toBe("https://documents.s3.example.com");
+    expect(body.data.upload.method).toBe("POST");
+    expect(body.data.upload.fields.Policy).toBe("signed-policy");
     expect(transactionCall?.[0].input.TransactItems).toHaveLength(3);
     expect(transactionCall?.[0].input.TransactItems[0].Put.Item.entityType).toBe("Document");
-    expect(transactionCall?.[0].input.TransactItems[0].Put.Item.documentType).toBe("VOUCHER");
-    expect(transactionCall?.[0].input.TransactItems[0].Put.Item.status).toBe("AVAILABLE");
+    expect(transactionCall?.[0].input.TransactItems[0].Put.Item.documentType).toBe("HOTEL");
+    expect(transactionCall?.[0].input.TransactItems[0].Put.Item.status).toBe("PENDING_UPLOAD");
     expect(transactionCall?.[0].input.TransactItems[1].Update.UpdateExpression).toContain(
       "destinationImageKey = if_not_exists(destinationImageKey, :destinationImageKey)"
     );
@@ -354,6 +483,40 @@ describe("trip and document handlers", () => {
         ":destinationImageKey"
       ]
     ).toBe("paris");
+
+    expect(mocks.createPresignedPost).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        Bucket: "documents",
+        Conditions: expect.arrayContaining([
+          ["content-length-range", 1, 25 * 1024 * 1024],
+          ["eq", "$Content-Type", "application/pdf"]
+        ])
+      })
+    );
+  });
+
+  it("rejects a declared upload size above the policy limit", async () => {
+    mocks.authenticate.mockResolvedValue({
+      userId: "seller_001",
+      roles: ["SELLER"],
+      rawClaims: {}
+    });
+
+    const response = await createDocumentUploadUrl(
+      baseEvent({
+        pathParameters: { tripId: "trip_001" },
+        body: {
+          fileName: "voucher.pdf",
+          contentType: "application/pdf",
+          sizeBytes: 25 * 1024 * 1024 + 1
+        }
+      })
+    );
+
+    expect(response.statusCode).toBe(400);
+    expect(mocks.createPresignedPost).not.toHaveBeenCalled();
+    expect(mocks.dynamoSend).not.toHaveBeenCalled();
   });
 
   it("blocks clients from creating document upload URLs", async () => {
@@ -391,6 +554,155 @@ describe("trip and document handlers", () => {
     expect(response.statusCode).toBe(200);
     expect(body.data.download.url).toBe("https://signed.example.com");
     expect(body.data.document.documentId).toBe("doc_001");
+  });
+
+  it("does not create download URLs for documents awaiting approval", async () => {
+    mocks.dynamoSend.mockImplementation(async (command: { constructor: { name: string } }) => {
+      if (command.constructor.name === "GetCommand") {
+        const key = (command as any).input.Key;
+        return key.SK === "META"
+          ? { Item: trip }
+          : { Item: { ...document, status: "PENDING_UPLOAD" } };
+      }
+
+      throw new Error(`Unexpected command ${command.constructor.name}`);
+    });
+
+    const response = await createDocumentDownloadUrl(
+      baseEvent({ pathParameters: { tripId: "trip_001", documentId: "doc_001" } })
+    );
+    const body = JSON.parse(response.body ?? "{}");
+
+    expect(response.statusCode).toBe(409);
+    expect(body.error.message).toBe("Document is not available for download");
+    expect(mocks.getSignedUrl).not.toHaveBeenCalled();
+  });
+
+  it("approves an uploaded PDF and records its actual size", async () => {
+    mocks.authenticate.mockResolvedValue({
+      userId: "seller_001",
+      roles: ["SELLER"],
+      rawClaims: {}
+    });
+    mocks.dynamoSend.mockImplementation(async (command: { constructor: { name: string } }) => {
+      if (command.constructor.name === "GetCommand") {
+        const key = (command as any).input.Key;
+        return key.SK === "META" ? { Item: trip } : { Item: document };
+      }
+
+      if (command.constructor.name === "TransactWriteCommand") {
+        return {};
+      }
+
+      throw new Error(`Unexpected command ${command.constructor.name}`);
+    });
+    mocks.s3Send.mockImplementation(async (command: { constructor: { name: string } }) => {
+      if (command.constructor.name === "HeadObjectCommand") {
+        return { ContentLength: 512, ContentType: "application/pdf" };
+      }
+
+      if (command.constructor.name === "GetObjectCommand") {
+        return {
+          Body: {
+            transformToByteArray: async () => new TextEncoder().encode("%PDF-")
+          }
+        };
+      }
+
+      throw new Error(`Unexpected command ${command.constructor.name}`);
+    });
+
+    const response = await updateDocumentStatus(
+      baseEvent({
+        pathParameters: { tripId: "trip_001", documentId: "doc_001" },
+        body: { status: "AVAILABLE" }
+      })
+    );
+    const body = JSON.parse(response.body ?? "{}");
+    const transactionCall = mocks.dynamoSend.mock.calls.find(
+      ([command]) => command.constructor.name === "TransactWriteCommand"
+    );
+    const headCall = mocks.s3Send.mock.calls.find(
+      ([command]) => command.constructor.name === "HeadObjectCommand"
+    );
+    const signatureCall = mocks.s3Send.mock.calls.find(
+      ([command]) => command.constructor.name === "GetObjectCommand"
+    );
+
+    expect(response.statusCode).toBe(200);
+    expect(body.data.document.status).toBe("AVAILABLE");
+    expect(body.data.document.sizeBytes).toBe(512);
+    expect(transactionCall?.[0].input.TransactItems[0].Update.ExpressionAttributeValues[":sizeBytes"]).toBe(512);
+    expect(transactionCall?.[0].input.TransactItems[1].Put.Item.action).toBe("DOCUMENT_APPROVED");
+    expect(headCall?.[0].input).toEqual({ Bucket: "documents", Key: document.s3Key });
+    expect(signatureCall?.[0].input.Range).toBe("bytes=0-4");
+  });
+
+  it("does not approve an object that does not contain a PDF signature", async () => {
+    mocks.authenticate.mockResolvedValue({
+      userId: "seller_001",
+      roles: ["SELLER"],
+      rawClaims: {}
+    });
+    mocks.dynamoSend.mockImplementation(async (command: { constructor: { name: string }; input?: any }) => {
+      if (command.constructor.name === "GetCommand") {
+        return command.input?.Key?.SK === "META" ? { Item: trip } : { Item: document };
+      }
+
+      throw new Error(`Unexpected command ${command.constructor.name}`);
+    });
+    mocks.s3Send.mockImplementation(async (command: { constructor: { name: string } }) => {
+      if (command.constructor.name === "HeadObjectCommand") {
+        return { ContentLength: 512, ContentType: "application/pdf" };
+      }
+
+      if (command.constructor.name === "GetObjectCommand") {
+        return {
+          Body: {
+            transformToByteArray: async () => new TextEncoder().encode("hello")
+          }
+        };
+      }
+
+      throw new Error(`Unexpected command ${command.constructor.name}`);
+    });
+
+    const response = await updateDocumentStatus(
+      baseEvent({
+        pathParameters: { tripId: "trip_001", documentId: "doc_001" },
+        body: { status: "AVAILABLE" }
+      })
+    );
+    const body = JSON.parse(response.body ?? "{}");
+
+    expect(response.statusCode).toBe(409);
+    expect(body.error.message).toBe("Uploaded document is not a valid PDF");
+    expect(mocks.dynamoSend.mock.calls.some(([command]) =>
+      command.constructor.name === "TransactWriteCommand"
+    )).toBe(false);
+  });
+
+  it("requires administrators to approve documents when review is enabled", async () => {
+    mocks.authenticate.mockResolvedValue({
+      userId: "seller_001",
+      roles: ["SELLER"],
+      rawClaims: {}
+    });
+    config.requireDocumentReview = true;
+
+    const response = await updateDocumentStatus(
+      baseEvent({
+        pathParameters: { tripId: "trip_001", documentId: "doc_001" },
+        body: { status: "AVAILABLE" }
+      })
+    );
+    const body = JSON.parse(response.body ?? "{}");
+
+    expect(response.statusCode).toBe(403);
+    expect(body.error.message).toContain("Only administrators can approve");
+    expect(mocks.dynamoSend.mock.calls.some(([command]) =>
+      command.constructor.name === "TransactWriteCommand"
+    )).toBe(false);
   });
 
   it("deletes a trip document for the managing seller", async () => {

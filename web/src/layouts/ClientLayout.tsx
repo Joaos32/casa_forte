@@ -105,8 +105,8 @@ export default function ClientLayout() {
   };
 
   return (
-    <div className="flex h-screen overflow-hidden bg-beige">
-      <aside className="hidden w-72 flex-shrink-0 flex-col border-r border-line bg-porcelain/92 shadow-card lg:flex">
+    <div className="flex h-screen supports-[height:100dvh]:h-dvh min-h-0 overflow-hidden bg-beige pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)]">
+      <aside className="hidden min-h-0 w-72 flex-shrink-0 flex-col border-r border-line bg-porcelain/92 shadow-card lg:flex">
         <div className="border-b border-line px-6 py-5">
           <button className="flex items-center gap-3 text-left" onClick={() => navigate("/client")}>
             <img alt="Casa Forte Turismo" className="h-10 w-12 object-contain" src={brandSymbol} />
@@ -131,7 +131,7 @@ export default function ClientLayout() {
           </div>
         </div>
 
-        <nav className="flex-1 space-y-1 overflow-y-auto px-4 pb-4">
+        <nav className="min-h-0 flex-1 space-y-1 overflow-y-auto overscroll-contain px-4 pb-4">
           {NAV_ITEMS.map(({ to, label, icon: Icon, end }) => (
             <NavLink key={to} className={({ isActive }) => navClass(isActive)} end={end} to={to}>
               {({ isActive }) => (
@@ -156,13 +156,13 @@ export default function ClientLayout() {
       </aside>
 
       {mobileOpen ? (
-        <div className="fixed inset-0 z-50 lg:hidden">
+        <div className="fixed inset-0 z-50 overflow-y-auto overscroll-contain lg:hidden">
           <button
             aria-label="Fechar menu"
             className="absolute inset-0 bg-ink/42 backdrop-blur-sm"
             onClick={() => setMobileOpen(false)}
           />
-          <aside className="absolute bottom-0 left-0 top-0 flex w-72 flex-col bg-porcelain shadow-hero">
+          <aside className="absolute bottom-0 left-0 top-0 flex min-h-0 w-72 flex-col overflow-hidden bg-porcelain pb-[env(safe-area-inset-bottom)] pt-[env(safe-area-inset-top)] shadow-hero">
             <div className="flex items-center justify-between border-b border-line px-5 py-4">
               <div className="flex items-center gap-3">
                 <img alt="Casa Forte Turismo" className="h-9 w-11 object-contain" src={brandSymbol} />
@@ -176,7 +176,7 @@ export default function ClientLayout() {
                 <X className="h-4 w-4" />
               </button>
             </div>
-            <nav className="flex-1 space-y-1 px-4 py-4">
+            <nav className="min-h-0 flex-1 space-y-1 overflow-y-auto overscroll-contain px-4 py-4">
               {NAV_ITEMS.map(({ to, label, icon: Icon, end }) => (
                 <NavLink
                   key={to}
@@ -207,7 +207,7 @@ export default function ClientLayout() {
         </div>
       ) : null}
 
-      <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
         <header className="flex flex-shrink-0 items-center justify-between border-b border-line bg-porcelain/90 px-4 py-3 backdrop-blur lg:px-8">
           <div className="flex items-center gap-3">
             <button aria-label="Abrir menu" className="icon-tile lg:hidden" onClick={() => setMobileOpen(true)}>
@@ -233,7 +233,7 @@ export default function ClientLayout() {
               </button>
 
               {notificationsOpen ? (
-                <div className="absolute right-0 top-12 z-40 w-80 max-w-[calc(100vw-2rem)] overflow-hidden rounded-2xl border border-line bg-porcelain shadow-hero">
+                <div className="absolute right-0 top-12 z-40 flex max-h-[calc(100vh-5rem)] supports-[height:100dvh]:max-h-[calc(100dvh-5rem)] w-80 max-w-[calc(100vw-2rem)] flex-col overflow-hidden rounded-2xl border border-line bg-porcelain shadow-hero">
                   <div className="flex items-center justify-between gap-3 border-b border-line px-4 py-3">
                     <div>
                       <p className="text-sm font-black text-ink">Notificações</p>
@@ -251,7 +251,7 @@ export default function ClientLayout() {
                     ) : null}
                   </div>
 
-                  <div className="max-h-80 overflow-y-auto p-2">
+                  <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-2">
                     {notifications.length > 0 ? (
                       notifications.map((notification) => {
                         const isUnread = !readNotificationIds.includes(notification.id);
@@ -310,7 +310,7 @@ export default function ClientLayout() {
           </div>
         </header>
 
-        <main className="flex-1 overflow-y-auto">
+        <main className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
           <Outlet />
         </main>
 

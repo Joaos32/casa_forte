@@ -1,0 +1,86 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Casa Forte client activation API",
+  "description": "POST /users for CLIENT sends an activation email. POST /users/{userId}/activation-email resends it for pending clients. POST /auth/activate is public and consumes a one-use token. All responses use the existing success/data/error envelope. Create returns 201 with user and invitationSent:true; resend returns 200 with sent:true; activation returns 200 with activated:true. Errors: 400 invalid payload/token/expired/used token, 401 unauthenticated, 403 unauthorized, 404 missing client, 409 duplicate email or already activated, 429 throttled, 503 email unconfigured/unavailable. No password or activation token is returned by admin endpoints. Existing account credentials are preserved.",
+  "$defs": {
+    "InviteClientInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "email",
+        "role"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 180
+        },
+        "role": {
+          "type": "string",
+          "enum": [
+            "CLIENT"
+          ]
+        }
+      }
+    },
+    "ActivateClientInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "token",
+        "password"
+      ],
+      "properties": {
+        "token": {
+          "type": "string",
+          "minLength": 32,
+          "maxLength": 256,
+          "pattern": "^[A-Za-z0-9_.-]+$"
+        },
+        "password": {
+          "type": "string",
+          "minLength": 12,
+          "maxLength": 128,
+          "pattern": "^(?=\\S+$)(?=.*[a-z])(?=.*[A-Z])(?=.*\\d)(?=.*[^A-Za-z0-9]).{12,}$"
+        }
+      }
+    },
+    "ActivateClientResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "activated"
+      ],
+      "properties": {
+        "activated": {
+          "type": "boolean",
+          "enum": [
+            true
+          ]
+        }
+      }
+    },
+    "ResendActivationResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "sent"
+      ],
+      "properties": {
+        "sent": {
+          "type": "boolean",
+          "enum": [
+            true
+          ]
+        }
+      }
+    }
+  }
+}

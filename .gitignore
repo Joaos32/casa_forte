@@ -9,6 +9,7 @@ AndroidSdkLocal/
 # Builds
 dist/
 build/
+web/public/ocr/
 cdk.out/
 synth-output.txt
 .expo/
@@ -33,3 +34,10 @@ yarn-error.log*
 .DS_Store
 Thumbs.db
 .vscode/
+
+# Local data and generated artifacts
+.tmp/
+/Documentos/
+/mobile-preview-*.png
+/eng.traineddata
+/por.traineddata

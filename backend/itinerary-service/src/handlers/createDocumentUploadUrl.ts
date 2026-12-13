@@ -1,7 +1,6 @@
 import type { APIGatewayProxyEventV2 } from "aws-lambda";
-import { PutObjectCommand } from "@aws-sdk/client-s3";
+import { createPresignedPost } from "@aws-sdk/s3-presigned-post";
 import { TransactWriteCommand } from "@aws-sdk/lib-dynamodb";
-import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import { ulid } from "ulid";
 import { z } from "zod";
 import { authenticate } from "../auth/cognitoAuth.js";
@@ -23,10 +22,9 @@ const maxPdfSizeBytes = 25 * 1024 * 1024;
 
 const createDocumentUploadUrlSchema = z.object({
   fileName: z.string().min(1).max(180),
-  documentType: z.string().trim().min(1).max(40).default("OTHER"),
+  documentType: z.enum(["FLIGHT", "HOTEL", "TRANSFER", "INSURANCE", "ITINERARY", "CRUISE", "TICKET", "OTHER"]).default("OTHER"),
   contentType: z.literal("application/pdf"),
-  sizeBytes: z.number().int().min(1).max(maxPdfSizeBytes),
-  status: z.enum(["PENDING_UPLOAD", "AVAILABLE"]).default("PENDING_UPLOAD")
+  sizeBytes: z.number().int().min(1).max(maxPdfSizeBytes)
 });
 
 const parseJsonBody = (body?: string) => {
@@ -107,7 +105,7 @@ export const handler = async (event: APIGatewayProxyEventV2) => {
       s3Key,
       contentType: payload.contentType,
       sizeBytes: payload.sizeBytes,
-      status: payload.status,
+      status: "PENDING_UPLOAD" as const,
       createdByUserId: user.userId,
       createdAt: now,
       updatedAt: now,
@@ -120,6 +118,19 @@ export const handler = async (event: APIGatewayProxyEventV2) => {
           }
         : {})
     };
+
+    const upload = await createPresignedPost(s3, {
+      Bucket: config.documentsBucketName,
+      Key: s3Key,
+      Expires: uploadUrlTtlSeconds,
+      Fields: {
+        "Content-Type": payload.contentType
+      },
+      Conditions: [
+        ["content-length-range", 1, maxPdfSizeBytes],
+        ["eq", "$Content-Type", payload.contentType]
+      ]
+    });
 
     await dynamo.send(
       new TransactWriteCommand({
@@ -166,26 +177,14 @@ export const handler = async (event: APIGatewayProxyEventV2) => {
       })
     );
 
-    const uploadUrl = await getSignedUrl(
-      s3,
-      new PutObjectCommand({
-        Bucket: config.documentsBucketName,
-        Key: s3Key,
-        ContentType: payload.contentType
-      }),
-      { expiresIn: uploadUrlTtlSeconds }
-    );
-
     return created(
       {
         document: toDocumentDto(document),
         upload: {
-          method: "PUT",
-          url: uploadUrl,
+          method: "POST",
+          url: upload.url,
           expiresAt,
-          headers: {
-            "content-type": payload.contentType
-          }
+          fields: upload.fields
         }
       },
       requestId

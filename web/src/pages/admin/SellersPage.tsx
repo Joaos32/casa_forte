@@ -1,7 +1,8 @@
-import { useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { CalendarDays, Mail, Plus, ShieldCheck, UserRound, X } from "lucide-react";
 import { useAuth } from "../../App";
 import { formatDate } from "../../mock";
+import type { PortalUser } from "../../types";
 
 type SellerFormState = {
   username: string;
@@ -16,24 +17,51 @@ const emptySellerForm: SellerFormState = {
 };
 
 export default function AdminSellers() {
-  const { auth, createSeller, users } = useAuth();
+  const { auth, createSeller, listUsers } = useAuth();
+  const [sellers, setSellers] = useState<PortalUser[]>([]);
+  const [isLoading, setIsLoading] = useState(true);
+  const [loadError, setLoadError] = useState("");
   const [isFormOpen, setIsFormOpen] = useState(false);
   const [form, setForm] = useState<SellerFormState>(emptySellerForm);
   const [feedback, setFeedback] = useState<{ message: string; success: boolean } | null>(null);
   const [isSaving, setIsSaving] = useState(false);
 
-  const sellers = users.filter((user) => user.mode === "seller");
+  const refreshSellers = useCallback(async () => {
+    if (auth?.mode !== "admin") return;
+
+    setIsLoading(true);
+    setLoadError("");
+    try {
+      setSellers(await listUsers("SELLER"));
+    } catch (caughtError) {
+      setLoadError(
+        caughtError instanceof Error
+          ? caughtError.message
+          : "Não foi possível carregar os vendedores."
+      );
+    } finally {
+      setIsLoading(false);
+    }
+  }, [auth?.mode, listUsers]);
+
+  useEffect(() => {
+    void refreshSellers();
+  }, [refreshSellers]);
 
   const saveSeller = async () => {
     setIsSaving(true);
-    const result = await createSeller(form);
-    setIsSaving(false);
-    setFeedback(result);
+    try {
+      const result = await createSeller(form);
+      setFeedback(result);
 
-    if (!result.success) return;
+      if (!result.success) return;
 
-    setForm(emptySellerForm);
-    setIsFormOpen(false);
+      setForm(emptySellerForm);
+      setIsFormOpen(false);
+      await refreshSellers();
+    } finally {
+      setIsSaving(false);
+    }
   };
 
   if (auth?.mode !== "admin") {
@@ -86,6 +114,16 @@ export default function AdminSellers() {
         </div>
       ) : null}
 
+      {loadError ? (
+        <div className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-burgundy/20 bg-burgundy/5 px-4 py-3 text-sm font-bold text-burgundy" role="alert">
+          <span>{loadError}</span>
+          <button className="btn-secondary py-2 text-xs" onClick={() => void refreshSellers()}>
+            Tentar novamente
+          </button>
+        </div>
+      ) : null}
+
+      {!isLoading && !loadError && sellers.length > 0 ? (
       <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
         {sellers.map((seller) => (
           <div key={seller.email} className="card p-5">
@@ -123,10 +161,23 @@ export default function AdminSellers() {
           </div>
         ))}
       </div>
+      ) : null}
+
+      {isLoading ? (
+        <div className="card py-12 text-center text-sm font-semibold text-muted" role="status">
+          Carregando vendedores...
+        </div>
+      ) : null}
+
+      {!isLoading && !loadError && sellers.length === 0 ? (
+        <div className="card py-12 text-center text-sm font-semibold text-muted">
+          Nenhum vendedor cadastrado.
+        </div>
+      ) : null}
 
       {isFormOpen ? (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-ink/45 p-4 backdrop-blur-sm">
-          <div className="w-full max-w-md rounded-2xl bg-porcelain p-5 shadow-hero">
+        <div className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-ink/45 p-4 backdrop-blur-sm">
+          <div className="max-h-[calc(100vh-2rem)] supports-[height:100dvh]:max-h-[calc(100dvh-2rem)] w-full max-w-md overflow-y-auto overscroll-contain rounded-2xl bg-porcelain p-5 shadow-hero">
             <div className="mb-5 flex items-start justify-between gap-4">
               <div>
                 <p className="label-row">Cadastro operacional</p>

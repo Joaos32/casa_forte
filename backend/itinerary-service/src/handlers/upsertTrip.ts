@@ -1,10 +1,11 @@
 import type { APIGatewayProxyEventV2 } from "aws-lambda";
-import { GetCommand, PutCommand } from "@aws-sdk/lib-dynamodb";
+import { GetCommand, PutCommand, QueryCommand } from "@aws-sdk/lib-dynamodb";
 import { ulid } from "ulid";
 import { z } from "zod";
 import { authenticate, hasRole } from "../auth/cognitoAuth.js";
 import { dynamo } from "../data/dynamo.js";
 import { resolveDestinationImage } from "../domain/destinationImages.js";
+import { touristDestinationsSchema } from "../domain/touristDestinations.js";
 import { toTripDto, type Trip, type TripStatus } from "../domain/trips.js";
 import { config } from "../shared/config.js";
 import { created, errorResponse, HttpError, ok } from "../shared/http.js";
@@ -24,6 +25,7 @@ const upsertTripSchema = z.object({
   tripId: z.string().trim().min(1).max(80).optional(),
   title: z.string().trim().min(1).max(180),
   destination: z.string().trim().min(1).max(180),
+  touristDestinations: touristDestinationsSchema.optional(),
   destinationImageKey: optionalText,
   imageKey: optionalText,
   imageUrl: z.string().trim().url().optional(),
@@ -40,6 +42,13 @@ const upsertTripSchema = z.object({
   hotelName: optionalText,
   checkInDate: optionalText,
   checkOutDate: optionalText,
+  transferProvider: optionalText,
+  transferDate: optionalText,
+  transferTime: optionalText,
+  transferPickupLocation: optionalText,
+  transferDropoffLocation: optionalText,
+  transferContact: optionalText,
+  transferReference: optionalText,
   startDate: z.string().trim().min(1).max(20),
   endDate: z.string().trim().min(1).max(20),
   status: z.enum(tripStatuses),
@@ -58,6 +67,37 @@ const parseJsonBody = (body?: string) => {
   } catch {
     throw new HttpError(400, "Request body must be valid JSON");
   }
+};
+
+const sellerOwnsClient = async (sellerId: string, clientId: string) => {
+  let exclusiveStartKey: Record<string, unknown> | undefined;
+
+  do {
+    const result = await dynamo.send(
+      new QueryCommand({
+        TableName: config.tableName,
+        IndexName: "GSI1",
+        KeyConditionExpression: "GSI1PK = :clientPk AND begins_with(GSI1SK, :tripPrefix)",
+        FilterExpression: "entityType = :tripEntity AND sellerId = :sellerId",
+        ExpressionAttributeValues: {
+          ":clientPk": `USER#${clientId}`,
+          ":tripPrefix": "TRIP#",
+          ":tripEntity": "Trip",
+          ":sellerId": sellerId
+        },
+        Limit: 100,
+        ExclusiveStartKey: exclusiveStartKey
+      })
+    );
+
+    if ((result.Items ?? []).some((item) => item.entityType === "Trip" && item.sellerId === sellerId)) {
+      return true;
+    }
+
+    exclusiveStartKey = result.LastEvaluatedKey;
+  } while (exclusiveStartKey);
+
+  return false;
 };
 
 export const handler = async (event: APIGatewayProxyEventV2) => {
@@ -100,6 +140,22 @@ export const handler = async (event: APIGatewayProxyEventV2) => {
       throw new HttpError(403, "Seller cannot update trips assigned to another seller");
     }
 
+    if (
+      payload.tripId &&
+      hasRole(user, "SELLER") &&
+      existingTrip?.clientId !== payload.clientId
+    ) {
+      throw new HttpError(403, "Seller cannot change the client assigned to a trip");
+    }
+
+    if (
+      !payload.tripId &&
+      hasRole(user, "SELLER") &&
+      !(await sellerOwnsClient(user.userId, payload.clientId))
+    ) {
+      throw new HttpError(403, "Seller can only create trips for clients in their portfolio");
+    }
+
     if (hasRole(user, "SELLER") && payload.sellerId && payload.sellerId !== user.userId) {
       throw new HttpError(403, "Seller cannot assign trips to another seller");
     }
@@ -111,22 +167,49 @@ export const handler = async (event: APIGatewayProxyEventV2) => {
       tripId,
       title: payload.title,
       destination: payload.destination,
+      touristDestinations: hasRole(user, "ADMIN")
+        ? payload.touristDestinations ?? existingTrip?.touristDestinations ?? []
+        : existingTrip?.touristDestinations ?? [],
       destinationImageKey,
       imageKey: destinationImageKey,
       imageUrl,
-      airportName: payload.airportName,
-      airline: payload.airline,
-      boardingDate: payload.boardingDate,
-      boardingTime: payload.boardingTime,
-      flightNumber: payload.flightNumber,
-      seat: payload.seat,
-      boardingGate: payload.boardingGate,
-      flightStatus: payload.flightStatus,
-      roomNumber: payload.roomNumber,
-      floor: payload.floor,
-      hotelName: payload.hotelName,
-      checkInDate: payload.checkInDate,
-      checkOutDate: payload.checkOutDate,
+      airportName: payload.airportName ?? existingTrip?.airportName,
+      airline: payload.airline ?? existingTrip?.airline,
+      boardingDate: payload.boardingDate ?? existingTrip?.boardingDate,
+      boardingTime: payload.boardingTime ?? existingTrip?.boardingTime,
+      flightNumber: payload.flightNumber ?? existingTrip?.flightNumber,
+      seat: payload.seat ?? existingTrip?.seat,
+      boardingGate: payload.boardingGate ?? existingTrip?.boardingGate,
+      flightStatus: payload.flightStatus ?? existingTrip?.flightStatus,
+      flightLocator: existingTrip?.flightLocator,
+      flightSegments: existingTrip?.flightSegments,
+      carryOnBaggage: existingTrip?.carryOnBaggage,
+      checkedBaggage: existingTrip?.checkedBaggage,
+      roomNumber: payload.roomNumber ?? existingTrip?.roomNumber,
+      floor: payload.floor ?? existingTrip?.floor,
+      hotelName: payload.hotelName ?? existingTrip?.hotelName,
+      checkInDate: payload.checkInDate ?? existingTrip?.checkInDate,
+      checkOutDate: payload.checkOutDate ?? existingTrip?.checkOutDate,
+      hotelAddress: existingTrip?.hotelAddress,
+      hotelPhone: existingTrip?.hotelPhone,
+      hotelReservationCode: existingTrip?.hotelReservationCode,
+      hotelRoomType: existingTrip?.hotelRoomType,
+      hotelRoomCount: existingTrip?.hotelRoomCount,
+      checkInTime: existingTrip?.checkInTime,
+      checkOutTime: existingTrip?.checkOutTime,
+      insuranceProvider: existingTrip?.insuranceProvider,
+      insurancePlan: existingTrip?.insurancePlan,
+      insuranceStartDate: existingTrip?.insuranceStartDate,
+      insuranceEndDate: existingTrip?.insuranceEndDate,
+      insuranceEmergencyPhone: existingTrip?.insuranceEmergencyPhone,
+      insuranceCoverageSummary: existingTrip?.insuranceCoverageSummary,
+      transferProvider: payload.transferProvider ?? existingTrip?.transferProvider,
+      transferDate: payload.transferDate ?? existingTrip?.transferDate,
+      transferTime: payload.transferTime ?? existingTrip?.transferTime,
+      transferPickupLocation: payload.transferPickupLocation ?? existingTrip?.transferPickupLocation,
+      transferDropoffLocation: payload.transferDropoffLocation ?? existingTrip?.transferDropoffLocation,
+      transferContact: payload.transferContact ?? existingTrip?.transferContact,
+      transferReference: payload.transferReference ?? existingTrip?.transferReference,
       startDate: payload.startDate,
       endDate: payload.endDate,
       status: payload.status,

@@ -32,6 +32,11 @@ export const handler = async (event: APIGatewayProxyEventV2) => {
     assertCanAccessTrip(user, trip);
 
     const document = await getDocument(tripId, documentId);
+
+    if (document.status !== "AVAILABLE") {
+      throw new HttpError(409, "Document is not available for download");
+    }
+
     const fileName = toSafePdfFileName(document.fileName).replaceAll("\"", "_");
     const expiresAt = new Date(Date.now() + downloadUrlTtlSeconds * 1000).toISOString();
     const downloadUrl = await getSignedUrl(

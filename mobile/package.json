@@ -6,8 +6,15 @@
     "start": "expo start",
     "android": "expo run:android",
     "ios": "expo run:ios",
+    "export:ios": "expo export --platform ios --output-dir dist/ios",
+    "check:ios": "npm run typecheck && npm test && npm run export:ios",
     "updates:configure": "npx eas-cli update:configure",
     "build:android:apk": "npx eas-cli build --platform android --profile production-apk",
+    "build:ios:simulator": "npx eas-cli@latest build --platform ios --profile ios-simulator",
+    "build:ios:testflight": "npx eas-cli@latest build --platform ios --profile production-ios",
+    "simulator:ios:availability": "npx eas-cli@latest simulator:availability",
+    "simulator:ios:start": "npx eas-cli@latest simulator:start --platform ios --type agent-device --name CasaForte-iOS-QA --max-duration-minutes 30 --max-idle-time-minutes 10 --no-force --non-interactive",
+    "simulator:ios:stop": "npx eas-cli@latest simulator:stop",
     "update:production": "npx eas-cli update --branch production",
     "update:preview": "npx eas-cli update --branch preview",
     "test": "vitest run",
@@ -30,5 +37,12 @@
     "babel-preset-expo": "~54.0.10",
     "typescript": "~5.9.2",
     "vitest": "^4.1.7"
+  },
+  "overrides": {
+    "brace-expansion@^1.1.7": "^1.1.21",
+    "image-size": "1.2.1",
+    "@expo/metro-config": {
+      "postcss": "^8.5.32"
+    }
   }
 }

@@ -1,6 +1,7 @@
 import { useNavigate, useParams } from "react-router-dom";
 import {
   ArrowLeft,
+  Briefcase,
   CalendarDays,
   Car,
   CheckCircle2,
@@ -87,10 +88,83 @@ export default function ClientTripDetail() {
 
   const days = getDurationDays(trip);
   const progress = getTripProgress(trip);
-  const pending = "A confirmar";
+  const flightSegments = trip.flightSegments ?? [];
+  const flightDateTime = (date?: string, time?: string) => [date ? formatDate(date) : undefined, time]
+    .filter((value): value is string => Boolean(value))
+    .join(" · ");
+  const insuranceValidity = trip.insuranceStartDate && trip.insuranceEndDate
+    ? `${formatDate(trip.insuranceStartDate)} a ${formatDate(trip.insuranceEndDate)}`
+    : trip.insuranceStartDate
+      ? formatDate(trip.insuranceStartDate)
+      : trip.insuranceEndDate
+        ? formatDate(trip.insuranceEndDate)
+        : undefined;
+  const rowIfPresent = (label: string, value?: string, icon?: React.ElementType): RowItem | undefined =>
+    value?.trim() ? { label, value, icon } : undefined;
+  const optionalRows = (rows: Array<RowItem | undefined>) => rows.filter((row): row is RowItem => Boolean(row));
+  const legacyFlightRows = optionalRows([
+    rowIfPresent("Companhia", trip.airline, Plane),
+    rowIfPresent("Número do voo", trip.flightNumber, Hash),
+    rowIfPresent("Origem", trip.airportName, MapPin),
+    rowIfPresent("Data de embarque", trip.boardingDate ? formatDate(trip.boardingDate) : undefined, CalendarDays),
+    rowIfPresent("Hora de embarque", trip.boardingTime, Clock3),
+    rowIfPresent("Assento", trip.seat, DoorOpen),
+    rowIfPresent("Portão", trip.boardingGate, MapPin),
+    rowIfPresent("Status do voo", trip.flightStatus, CheckCircle2),
+    rowIfPresent("Localizador", trip.flightLocator, Hash),
+    rowIfPresent("Bagagem de mão", trip.carryOnBaggage, Briefcase),
+    rowIfPresent("Bagagem despachada", trip.checkedBaggage, Briefcase),
+  ]);
+  const flightSections = flightSegments.length > 0
+    ? flightSegments.map((segment, index) => ({
+      title: flightSegments.length > 1 ? `Aéreo · trecho ${index + 1}` : "Aéreo",
+      rows: optionalRows([
+        rowIfPresent("Rota", segment.origin && segment.destination ? `${segment.origin} → ${segment.destination}` : undefined, MapPin),
+        rowIfPresent("Companhia", segment.airline ?? trip.airline, Plane),
+        rowIfPresent("Número do voo", segment.flightNumber, Hash),
+        rowIfPresent("Partida", flightDateTime(segment.departureDate, segment.departureTime) || undefined, CalendarDays),
+        rowIfPresent("Chegada", flightDateTime(segment.arrivalDate, segment.arrivalTime) || undefined, Clock3),
+        rowIfPresent("Terminal de partida", segment.departureTerminal, MapPin),
+        rowIfPresent("Terminal de chegada", segment.arrivalTerminal, MapPin),
+        ...(index === 0 ? [
+          rowIfPresent("Localizador", trip.flightLocator, Hash),
+          rowIfPresent("Bagagem de mão", trip.carryOnBaggage, Briefcase),
+          rowIfPresent("Bagagem despachada", trip.checkedBaggage, Briefcase),
+        ] : []),
+      ]),
+    }))
+    : legacyFlightRows.length > 0
+      ? [{ title: "Aéreo", rows: legacyFlightRows }]
+      : [];
+  const hotelRows = optionalRows([
+    rowIfPresent("Hotel", trip.hotelName, Hotel),
+    rowIfPresent("Endereço", trip.hotelAddress, MapPin),
+    rowIfPresent("Reserva", trip.hotelReservationCode, Hash),
+    rowIfPresent("Quarto", trip.hotelRoomType, DoorOpen),
+    rowIfPresent("Quantidade de quartos", trip.hotelRoomCount, DoorOpen),
+    rowIfPresent("Check-in", flightDateTime(trip.checkInDate, trip.checkInTime) || undefined, CalendarDays),
+    rowIfPresent("Check-out", flightDateTime(trip.checkOutDate, trip.checkOutTime) || undefined, CalendarDays),
+    rowIfPresent("Contato do hotel", trip.hotelPhone, MessageCircle),
+  ]);
+  const transferRows = optionalRows([
+    rowIfPresent("Prestador", trip.transferProvider, Car),
+    rowIfPresent("Data", trip.transferDate ? formatDate(trip.transferDate) : undefined, CalendarDays),
+    rowIfPresent("Horário", trip.transferTime, Clock3),
+    rowIfPresent("Origem", trip.transferPickupLocation, MapPin),
+    rowIfPresent("Destino", trip.transferDropoffLocation, MapPin),
+    rowIfPresent("Contato", trip.transferContact, MessageCircle),
+    rowIfPresent("Reserva", trip.transferReference, Hash),
+  ]);
+  const insuranceRows = optionalRows([
+    rowIfPresent("Seguradora", trip.insuranceProvider, Shield),
+    rowIfPresent("Plano", trip.insurancePlan, Shield),
+    rowIfPresent("Vigência", insuranceValidity, CalendarDays),
+    rowIfPresent("Emergência", trip.insuranceEmergencyPhone, MessageCircle),
+    rowIfPresent("Coberturas principais", trip.insuranceCoverageSummary),
+  ]);
 
   return (
-    <div className="pb-24 lg:pb-8">
+    <div className="pb-6 lg:pb-8">
       <section className="relative min-h-[430px] overflow-hidden">
         <img
           alt={trip.destination}
@@ -192,46 +266,21 @@ export default function ClientTripDetail() {
             </div>
           </section>
 
-          {trip.airline ? (
-            <DetailSection
-              icon={Plane}
-              rows={[
-                { label: "Companhia", value: trip.airline ?? pending, icon: Plane },
-                { label: "Número do voo", value: trip.flightNumber ?? pending, icon: Hash },
-                { label: "Data de embarque", value: formatDate(trip.boardingDate), icon: CalendarDays },
-                { label: "Hora de embarque", value: trip.boardingTime ?? pending, icon: Clock3 },
-                { label: "Assento", value: trip.seat ?? pending, icon: DoorOpen },
-                { label: "Portão", value: trip.boardingGate ?? pending, icon: MapPin },
-                { label: "Status do voo", value: trip.flightStatus ?? getStatusLabel(trip.status), icon: CheckCircle2 },
-              ]}
-              title="Aéreo"
-            />
+          {flightSections.map((section) => (
+            <DetailSection key={section.title} icon={Plane} rows={section.rows} title={section.title} />
+          ))}
+
+          {hotelRows.length > 0 ? (
+            <DetailSection icon={Hotel} rows={hotelRows} title="Hospedagem" />
           ) : null}
 
-          {trip.hotelName ? (
-            <DetailSection
-              icon={Hotel}
-              rows={[
-                { label: "Hotel", value: trip.hotelName ?? pending, icon: Hotel },
-                { label: "Quarto", value: trip.roomNumber ?? pending, icon: DoorOpen },
-                { label: "Andar", value: trip.floor ?? pending },
-                { label: "Check-in", value: formatDate(trip.checkInDate), icon: CalendarDays },
-                { label: "Check-out", value: formatDate(trip.checkOutDate), icon: CalendarDays },
-              ]}
-              title="Hospedagem"
-            />
+          {transferRows.length > 0 ? (
+            <DetailSection icon={Car} rows={transferRows} title="Transfer" />
           ) : null}
 
-          <DetailSection
-            icon={Car}
-            rows={[
-              { label: "Chegada", value: "Motorista aguardando no desembarque", icon: Car },
-              { label: "Retorno", value: "Hotel até o aeroporto confirmado", icon: Car },
-              { label: "Contato", value: "Consultor Casa Forte", icon: MessageCircle },
-              { label: "Seguro viagem", value: "Cobertura premium ativa", icon: Shield },
-            ]}
-            title="Transfer e suporte"
-          />
+          {insuranceRows.length > 0 ? (
+            <DetailSection icon={Shield} rows={insuranceRows} title="Seguro viagem" />
+          ) : null}
         </div>
 
         <aside className="space-y-5">

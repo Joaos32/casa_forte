@@ -18,6 +18,7 @@ POST /trips/{tripId}/itineraries
 GET /trips/{tripId}/documents
 POST /trips/{tripId}/documents/upload-url
 POST /trips/{tripId}/documents/{documentId}/download-url
+POST /trips/{tripId}/documents/{documentId}/status
 GET /integrations/airports
 GET /integrations/carriers
 GET /integrations/flights/{flightNumber}/status
@@ -68,14 +69,14 @@ npx cdk bootstrap
 npx cdk deploy -c stage=dev
 ```
 
-Para criar uma conta de teste `CLIENT` no ambiente `dev`, faca o deploy com o seed habilitado:
+Para criar uma conta descartavel `CLIENT` em um ambiente nao produtivo, habilite o seed e informe uma senha forte exclusiva:
 
 ```bash
 npm run build
-npx cdk deploy -c stage=dev -c seedTestUser=true -c testUserEmail="cliente.teste@example.com" -c testUserPassword="CasaForte#2026"
+npx cdk deploy -c stage=dev -c seedTestUser=true -c testUserEmail="cliente.teste@example.com" -c testUserPassword="<SENHA_FORTE_DESCARTAVEL>"
 ```
 
-Use o e-mail informado em `testUserEmail` e a senha informada em `testUserPassword` no app mobile. Troque a senha do exemplo por uma senha descartavel de desenvolvimento com pelo menos 12 caracteres, letra maiuscula, letra minuscula, numero e simbolo. O seed de usuario de teste e bloqueado em `prod`. Como valores de contexto CDK aparecem no template de deploy, use apenas senha descartavel de desenvolvimento, nunca uma senha real ou reutilizada.
+Substitua o marcador por uma senha aleatoria com pelo menos 12 caracteres, letra maiuscula, letra minuscula, numero e simbolo; use-a no app mobile e descarte-a depois. O seed e bloqueado em `prod`. O valor de contexto aparece no template sintetizado e nos parametros de criacao do recurso, portanto proteja `cdk.out` e os artefatos do deploy e nunca use uma senha real ou reutilizada. Sem necessidade de conta de teste, deixe o seed desabilitado.
 
 Para producao:
 
@@ -84,16 +85,29 @@ npm run build
 npx cdk deploy -c stage=prod -c allowedOrigins='["https://admin.seudominio.com"]'
 ```
 
+O serviço cria os documentos como `PENDING_UPLOAD`. Depois do envio, a API verifica o tamanho,
+tipo e assinatura PDF antes de permitir o download. Para exigir aprovação de um administrador antes
+de liberar cada documento, habilite a política no deploy:
+
+```bash
+npx cdk deploy -c stage=prod -c requireDocumentReview=true -c allowedOrigins='["https://admin.seudominio.com"]'
+```
+
+Quando a política estiver ativa, somente administradores podem liberar documentos. Sem ela,
+administradores e vendedores da viagem podem liberar após o upload verificado.
+
 ## Conectar o mobile
 
-Apos o deploy, copie os outputs para `mobile/src/config/env.ts`:
+Depois do deploy, configure as variáveis `EXPO_PUBLIC_*` antes de iniciar ou compilar o app:
 
-- `ApiBaseUrl` -> `apiBaseUrl`
-- `CognitoUserPoolId` -> `cognitoUserPoolId`
-- `CognitoUserPoolClientId` -> `cognitoUserPoolClientId`
-- regiao AWS do deploy -> `awsRegion`
+- `EXPO_PUBLIC_AUTH_PROVIDER=cognito`
+- `EXPO_PUBLIC_API_BASE_URL` -> output `ApiBaseUrl`
+- `EXPO_PUBLIC_COGNITO_USER_POOL_ID` -> output `CognitoUserPoolId`
+- `EXPO_PUBLIC_COGNITO_USER_POOL_CLIENT_ID` -> output `CognitoUserPoolClientId`
+- `EXPO_PUBLIC_AWS_REGION` -> regiao AWS do deploy
 
-Depois de alterar `mobile/src/config/env.ts`, reinicie o Expo para o bundle carregar a nova configuracao.
+Reinicie o Expo para carregar a nova configuracao. O web também oferece configuração e confirmação
+de MFA TOTP.
 
 ## Configurar FlightAware AeroAPI
 

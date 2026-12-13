@@ -4,6 +4,7 @@ const mocks = vi.hoisted(() => ({
   configure: vi.fn(),
   fetchAuthSession: vi.fn(),
   signIn: vi.fn(),
+  confirmSignIn: vi.fn(),
   signOut: vi.fn(),
   getCurrentUser: vi.fn(),
   secureStore: {
@@ -23,6 +24,7 @@ vi.mock("aws-amplify", () => ({
 vi.mock("aws-amplify/auth", () => ({
   fetchAuthSession: mocks.fetchAuthSession,
   signIn: mocks.signIn,
+  confirmSignIn: mocks.confirmSignIn,
   signOut: mocks.signOut,
   getCurrentUser: mocks.getCurrentUser
 }));
@@ -36,22 +38,7 @@ vi.mock("@config/env", () => ({
     cognitoUserPoolId: "us-east-1_testpool",
     cognitoUserPoolClientId: "test-client",
     apiBaseUrl: "https://api.test",
-    supportWhatsAppPhone: "",
-    demoUsers: [
-      {
-        username: "vendedor@casaforteturismo.com.br",
-        password: "CasaForte#2026",
-        displayName: "Consultor Casa Forte",
-        userId: "demo-seller-casa-forte"
-      }
-    ],
-    demoUser: {
-      enabled: true,
-      username: "cliente.teste@casaforte.local",
-      password: "CasaForte#2026",
-      displayName: "Cliente Teste",
-      userId: "demo-client-test"
-    }
+    supportWhatsAppPhone: ""
   }
 }));
 
@@ -101,48 +88,19 @@ describe("authService", () => {
     await expect(authService.getIdToken()).resolves.toBeNull();
   });
 
-  it("signs in with the configured local demo account without calling Cognito", async () => {
-    await expect(
-      authService.signIn({
-        username: "cliente.teste@casaforte.local",
-        password: "CasaForte#2026"
-      })
-    ).resolves.toEqual({
-      isSignedIn: true,
-      nextStep: {
-        signInStep: "DONE"
-      }
+  it("uses Cognito for sign-in instead of local demo credential matching", async () => {
+    mocks.signIn.mockResolvedValue({ isSignedIn: true, nextStep: { signInStep: "DONE" } });
+
+    await authService.signIn({
+      username: "ana@example.com",
+      password: "Secret123!"
     });
 
-    expect(mocks.signIn).not.toHaveBeenCalled();
-    await expect(authService.getCurrentUser()).resolves.toEqual({
-      username: "Cliente Teste",
-      userId: "demo-client-test"
+    expect(mocks.signIn).toHaveBeenCalledWith({
+      username: "ana@example.com",
+      password: "Secret123!",
+      options: { authFlowType: "USER_PASSWORD_AUTH" }
     });
-    await expect(authService.getAccessToken()).resolves.toBeNull();
-    await authService.signOut();
-    expect(mocks.signOut).not.toHaveBeenCalled();
-  });
-
-  it("signs in with a web demo seller account without calling Cognito", async () => {
-    await expect(
-      authService.signIn({
-        username: "vendedor@casaforteturismo.com.br",
-        password: "CasaForte#2026"
-      })
-    ).resolves.toEqual({
-      isSignedIn: true,
-      nextStep: {
-        signInStep: "DONE"
-      }
-    });
-
-    expect(mocks.signIn).not.toHaveBeenCalled();
-    await expect(authService.getCurrentUser()).resolves.toEqual({
-      username: "Consultor Casa Forte",
-      userId: "demo-seller-casa-forte"
-    });
-    await authService.signOut();
   });
 
   it("signs in against the shared local server and stores the returned session", async () => {
@@ -157,7 +115,8 @@ describe("authService", () => {
           user: {
             clientId: "client-local-1",
             email: "cliente.novo@example.com",
-            username: "Cliente Novo"
+            username: "Cliente Novo",
+            role: "CLIENT"
           }
         }
       })
@@ -166,7 +125,7 @@ describe("authService", () => {
     await expect(
       authService.signIn({
         username: "cliente.novo@example.com",
-        password: "CasaForte#2026"
+        password: "LocalPass123!"
       })
     ).resolves.toEqual({
       isSignedIn: true,
@@ -182,7 +141,7 @@ describe("authService", () => {
       },
       body: JSON.stringify({
         email: "cliente.novo@example.com",
-        password: "CasaForte#2026"
+        password: "LocalPass123!"
       })
     });
 
@@ -195,10 +154,92 @@ describe("authService", () => {
         expiresAt: 1783987199000,
         user: {
           username: "Cliente Novo",
-          userId: "client-local-1"
+          userId: "client-local-1",
+          role: "CLIENT"
         }
       })
     );
+  });
+
+  it("returns the role from a local session", async () => {
+    env.authProvider = "local";
+    mocks.secureStore.getItemAsync.mockResolvedValue(
+      JSON.stringify({
+        accessToken: "seller-token",
+        expiresAt: Date.now() + 60_000,
+        user: { username: "Vendedor", userId: "seller-001", role: "SELLER" }
+      })
+    );
+
+    await expect(authService.getCurrentUser()).resolves.toEqual({
+      username: "Vendedor",
+      userId: "seller-001",
+      role: "SELLER"
+    });
+  });
+
+  it("allows Cognito sessions for client-only accounts", async () => {
+    mocks.fetchAuthSession.mockResolvedValue({
+      tokens: { accessToken: { payload: { "cognito:groups": ["CLIENT"] } } }
+    });
+    mocks.getCurrentUser.mockResolvedValue({ username: "cliente@example.com" });
+
+    await expect(authService.getCurrentUser()).resolves.toEqual({
+      username: "cliente@example.com",
+      role: "CLIENT"
+    });
+    expect(mocks.signOut).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { groups: ["ADMIN"], role: "ADMIN" },
+    { groups: ["SELLER"], role: "SELLER" },
+    { groups: ["CLIENT"], role: "CLIENT" },
+    { groups: ["CLIENT", "ADMIN"], role: "ADMIN" }
+  ])("maps Cognito role groups $groups to $role", async ({ groups, role }) => {
+      mocks.fetchAuthSession.mockResolvedValue({
+        tokens: { accessToken: { payload: { "cognito:groups": groups } } }
+      });
+      mocks.getCurrentUser.mockResolvedValue({ username: "usuario@example.com" });
+
+      await expect(authService.getCurrentUser()).resolves.toEqual({
+        username: "usuario@example.com",
+        role
+      });
+      expect(mocks.signOut).not.toHaveBeenCalled();
+      expect(mocks.getCurrentUser).toHaveBeenCalledOnce();
+    });
+
+  it("clears Cognito sessions without a supported app role", async () => {
+    mocks.fetchAuthSession.mockResolvedValue({
+      tokens: { accessToken: { payload: { "cognito:groups": [] } } }
+    });
+
+    await expect(authService.getCurrentUser()).rejects.toThrow(
+      "A conta não tem um perfil de acesso válido para o app Casa Forte."
+    );
+    expect(mocks.signOut).toHaveBeenCalledOnce();
+    expect(mocks.getCurrentUser).not.toHaveBeenCalled();
+  });
+
+  it("revokes a local session before clearing it from secure storage", async () => {
+    env.authProvider = "local";
+    mocks.secureStore.getItemAsync.mockResolvedValue(
+      JSON.stringify({
+        accessToken: "local-access-token",
+        expiresAt: Date.now() + 60_000,
+        user: { username: "Cliente", userId: "client-001" }
+      })
+    );
+    mocks.fetch.mockResolvedValue({ ok: true });
+
+    await authService.signOut();
+
+    expect(mocks.fetch).toHaveBeenCalledWith("https://api.test/auth/logout", {
+      method: "POST",
+      headers: { authorization: "Bearer local-access-token" }
+    });
+    expect(mocks.secureStore.deleteItemAsync).toHaveBeenCalledWith("casa_forte_local_session_v1");
   });
 
   it("does not bypass Cognito for the old local demo account", async () => {
@@ -217,18 +258,30 @@ describe("authService", () => {
     });
   });
 
-  it("shows a pt-BR message when Cognito requires an unsupported next step", async () => {
-    mocks.signIn.mockResolvedValue({
+  it("returns a TOTP challenge to the authentication provider", async () => {
+    const challenge = {
       isSignedIn: false,
-      nextStep: {
-        signInStep: "CONFIRM_SIGN_IN_WITH_TOTP_CODE"
-      }
-    });
+      nextStep: { signInStep: "CONFIRM_SIGN_IN_WITH_TOTP_CODE" }
+    };
+    mocks.signIn.mockResolvedValue(challenge);
 
     await expect(
       authService.signIn({ username: "ana@example.com", password: "Secret123!" })
-    ).rejects.toThrow(
-      "Este acesso precisa do codigo do aplicativo autenticador. Fale com a equipe Casa Forte para concluir."
+    ).resolves.toEqual(challenge);
+  });
+
+  it("confirms a six-digit TOTP code", async () => {
+    mocks.confirmSignIn.mockResolvedValue({ isSignedIn: true, nextStep: { signInStep: "DONE" } });
+
+    await authService.confirmMfaCode("123 456");
+
+    expect(mocks.confirmSignIn).toHaveBeenCalledWith({ challengeResponse: "123456" });
+  });
+
+  it("rejects invalid TOTP input before contacting Cognito", async () => {
+    await expect(authService.confirmMfaCode("123")).rejects.toThrow(
+      "Informe o código de seis dígitos do aplicativo autenticador."
     );
+    expect(mocks.confirmSignIn).not.toHaveBeenCalled();
   });
 });

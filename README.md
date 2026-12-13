@@ -21,6 +21,8 @@ Hoje o caminho principal de uso e a pilha local: um servidor Node roda na rede i
 - `SELLER`: acompanha a propria carteira de clientes, cadastra viagens e anexa documentos.
 - `CLIENT`: acessa suas viagens, documentos, informacoes de voo/hotel e roteiros.
 
+Consulte a [matriz de papéis e permissões](docs/roles-and-permissions.md) para o escopo detalhado de cada perfil.
+
 ## Funcionalidades
 
 - Login local para desenvolvimento e operacao interna.
@@ -47,11 +49,11 @@ API local em http://localhost:3333
    +-- web/dist
 ```
 
-O servidor local substitui, no ambiente atual, servicos como Cognito, DynamoDB e S3. Ele cria usuarios iniciais, guarda sessoes, persiste viagens em JSON e armazena PDFs em uma pasta local.
+O servidor local substitui, no ambiente atual, servicos como Cognito, DynamoDB e S3. O primeiro administrador precisa ser criado pelo bootstrap protegido abaixo; sessoes, viagens e PDFs ficam no armazenamento local.
 
 ## Requisitos
 
-- Node.js 20 ou superior.
+- Node.js 22.12 ou superior.
 - npm.
 - Windows com PowerShell para os scripts locais.
 - Android Studio/SDK ou EAS Build apenas se for gerar/rodar APK.
@@ -73,15 +75,44 @@ npm.cmd ci
 
 cd ..\infra
 npm.cmd ci
+
+cd ..\web
+npm.cmd ci
 ```
 
 ## Rodando o servidor local
 
-Na raiz do projeto:
+Na primeira inicializacao, configure um administrador com senha forte. O servidor nao cria mais contas nem viagens de demonstracao com credenciais conhecidas:
+
+```powershell
+$env:LOCAL_BOOTSTRAP_ADMIN_EMAIL = Read-Host "E-mail do administrador inicial"
+$securePassword = Read-Host "Senha forte do administrador" -AsSecureString
+$env:LOCAL_BOOTSTRAP_ADMIN_PASSWORD = [System.Net.NetworkCredential]::new("", $securePassword).Password
+```
+
+Entao inicie a pilha na raiz do projeto:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\start-local-stack.ps1
 ```
+
+Depois que a conta for criada no banco local, remova as variaveis da sessao do PowerShell:
+
+```powershell
+Remove-Item Env:LOCAL_BOOTSTRAP_ADMIN_EMAIL
+Remove-Item Env:LOCAL_BOOTSTRAP_ADMIN_PASSWORD
+Remove-Variable securePassword
+```
+
+Em bancos existentes, as contas de demonstracao antigas sao desativadas sem remover viagens ou documentos. Se essa for a unica conta administrativa, defina as variaveis de bootstrap antes de iniciar para criar ou recuperar um administrador.
+
+Para exigir aprovacao administrativa de documentos antes de libera-los ao cliente, defina antes de iniciar:
+
+```powershell
+$env:LOCAL_REQUIRE_DOCUMENT_REVIEW = "true"
+```
+
+Sem essa opcao, vendedores podem liberar documentos das viagens atribuidas a eles; somente administradores podem arquivar documentos.
 
 Ou abra:
 
@@ -89,7 +120,7 @@ Ou abra:
 scripts/start-local-stack.cmd
 ```
 
-O script faz o build do web, faz o build da API local e inicia o servidor na porta `3333`.
+O script faz o build do web, faz o build da API local e inicia o servidor na porta `3333`. Por seguranca, a API aceita conexoes somente de `127.0.0.1` e nao pode ser vinculada diretamente a uma interface de rede.
 
 Depois acesse:
 
@@ -103,16 +134,13 @@ Health check:
 http://127.0.0.1:3333/health
 ```
 
+Para acessar pelo celular ou por outros computadores, mantenha a API em `127.0.0.1` e configure um proxy reverso TLS no servidor. Defina `LOCAL_PUBLIC_BASE_URL` com a URL HTTPS publica do proxy e use essa mesma URL em `EXPO_PUBLIC_API_BASE_URL` ao iniciar o Expo. O proxy deve substituir o header `X-Real-IP` com o IP do cliente. Configure também `LOCAL_CORS_ORIGINS` com a origem HTTPS do painel web se ele for servido por outra origem.
+
 ## Usuarios iniciais
 
-| Perfil | E-mail | Senha |
-| --- | --- | --- |
-| Admin | `george.lira@casaforteturismo.com.br` | `CasaForte#2026` |
-| Vendedor | `vendedor@casaforteturismo.com.br` | `CasaForte#2026` |
-| Cliente | `maria.silva@email.com` | `CasaForte#2026` |
-| Cliente | `cliente.teste@example.com` | `CasaForte#2026` |
+Novos clientes recebem um e-mail para definir a própria senha. O administrador informa apenas nome e e-mail. Configure o SMTP e a URL pública conforme [ativação de clientes](docs/client-activation.md).
 
-Essas credenciais sao de desenvolvimento/demonstracao. Troque-as antes de qualquer uso real.
+Nao existem credenciais iniciais embutidas. Crie o primeiro administrador pelo bootstrap descrito em “Rodando o servidor local”.
 
 ## Iniciar junto com o Windows
 
@@ -129,6 +157,11 @@ Use esse modo na maquina que ficara ligada como servidor local 24x7.
 
 O app mobile fica em `mobile` e usa React Native, Expo e TypeScript.
 
+Para iOS a partir do Windows, veja [build e testes iOS](mobile/IOS_TESTING.md).
+O guia cobre verificacao local, simulador pelo navegador sem Mac/iPhone e
+preparacao para TestFlight. O [roteiro de QA iOS](docs/qa/ios-test-plan.md)
+separa os testes de logica da validacao nativa.
+
 Comandos principais:
 
 ```powershell
@@ -138,16 +171,18 @@ npm.cmd test
 npm.cmd run start
 ```
 
-Para um celular fisico acessar a API local, ele precisa estar na mesma rede da maquina que roda o servidor. Ajuste `mobile/src/config/env.ts`:
+Para celulares fisicos, use a URL HTTPS do proxy reverso configurado no servidor. Defina a variavel antes de iniciar o Expo:
 
-```ts
-apiBaseUrl: "http://IP_DO_SERVIDOR:3333"
+```powershell
+$env:EXPO_PUBLIC_API_BASE_URL = "https://portal.seudominio.com"
+npm.cmd run start
 ```
 
-Para emulador Android, use:
+Para emulador Android em desenvolvimento isolado, `10.0.2.2` aponta para o loopback do computador host. Configure essa URL somente no emulador; celulares fisicos e acessos por outros computadores devem usar o proxy TLS:
 
-```ts
-apiBaseUrl: "http://10.0.2.2:3333"
+```powershell
+$env:EXPO_PUBLIC_API_BASE_URL = "http://10.0.2.2:3333"
+npm.cmd run start
 ```
 
 Para gerar APK via EAS:
@@ -201,14 +236,16 @@ Principais rotas locais:
 
 ```http
 POST /auth/login
+POST /auth/logout
 POST /users
 GET /trips
 POST /trips
 GET /trips/{tripId}/documents
 POST /trips/{tripId}/documents/upload-url
 POST /trips/{tripId}/documents/{documentId}/download-url
+POST /trips/{tripId}/documents/{documentId}/status
 DELETE /trips/{tripId}/documents/{documentId}
-PUT /uploads/{uploadId}
+POST /uploads/{uploadId}  # multipart/form-data com campo file
 GET /downloads/{downloadId}
 GET /health
 ```
@@ -300,7 +337,7 @@ O workflow `.github/workflows/ci.yml` executa validacoes equivalentes no GitHub 
 ## Observacoes de seguranca
 
 - Nao commitar `.env`, tokens, chaves AWS, certificados ou dados reais de clientes.
-- As senhas listadas no README sao apenas para ambiente local/demo.
+- A senha de bootstrap e informada pelo operador e nunca deve ser reutilizada ou registrada no README.
 - PDFs e banco local ficam fora do Git em `backend/local-data`.
 - Em producao, CORS nao deve usar `*`.
 - Buckets S3 na infra AWS sao privados, criptografados e exigem SSL.

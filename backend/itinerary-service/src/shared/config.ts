@@ -12,6 +12,7 @@ export const config = {
   userPoolId: required("USER_POOL_ID"),
   userPoolClientId: required("USER_POOL_CLIENT_ID"),
   awsRegion: process.env.AWS_REGION ?? "us-east-1",
+  requireDocumentReview: process.env.REQUIRE_DOCUMENT_REVIEW === "true",
   destinationImagesBaseUrl: process.env.DESTINATION_IMAGES_BASE_URL,
   flightAwareApiKey: process.env.FLIGHTAWARE_API_KEY,
   flightAwareApiKeySecretId: process.env.FLIGHTAWARE_API_KEY_SECRET_ID,

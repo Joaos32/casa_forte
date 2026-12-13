@@ -1,7 +1,8 @@
 import { Routes, Route, Navigate } from "react-router-dom";
-import { useEffect, useState, createContext, useContext } from "react";
+import { useCallback, useState, createContext, useContext } from "react";
 import type { AuthState, Client, PortalUser } from "./types";
 import LoginPage from "./pages/LoginPage";
+import ActivateAccountPage from "./pages/ActivateAccountPage";
 import ClientLayout from "./layouts/ClientLayout";
 import AdminLayout from "./layouts/AdminLayout";
 import ClientHome from "./pages/client/HomePage";
@@ -17,155 +18,79 @@ import AdminSettings from "./pages/admin/SettingsPage";
 import AdminSellers from "./pages/admin/SellersPage";
 import { PortalDataProvider } from "./data/PortalDataContext";
 import {
+  cancelMfaChallenge,
   clearAuthSession,
+  completeMfaChallenge,
   loadStoredAuthSession,
+  revokeLocalSession,
+  type LoginResult,
   saveAuthSession,
   signInWithCognito,
 } from "./services/authSession";
-import { portalApi } from "./services/portalApi";
+import { portalApi, type ManagedPortalUserRole } from "./services/portalApi";
 
 type AuthContextType = {
   auth: AuthState | null;
-  users: PortalUser[];
-  createSeller: (seller: { username: string; email: string; password: string }) => {
-    message: string;
-    success: boolean;
-  } | Promise<{
+  listUsers: (role: ManagedPortalUserRole) => Promise<PortalUser[]>;
+  createSeller: (seller: { username: string; email: string; password: string }) => Promise<{
     message: string;
     success: boolean;
   }>;
-  createClient: (client: { name: string; email: string; password: string; phone?: string }) => Promise<{
+  createClient: (client: { name: string; email: string }) => Promise<{
     message: string;
     success: boolean;
     client?: Client;
   }>;
-  login: (email: string, password: string) => Promise<AuthState | null>;
-  logout: () => void;
+  resendClientActivation: (clientId: string) => Promise<void>;
+  login: (email: string, password: string) => Promise<LoginResult | null>;
+  completeMfa: (code: string) => Promise<AuthState>;
+  cancelMfa: () => void;
+  logout: () => Promise<void>;
 };
 
 export const AuthContext = createContext<AuthContextType>({
   auth: null,
-  users: [],
-  createSeller: () => ({ message: "Cadastro indisponível.", success: false }),
+  listUsers: async () => {
+    throw new Error("A lista de usuários não está disponível.");
+  },
+  createSeller: async () => ({ message: "Cadastro indisponível.", success: false }),
   createClient: async () => ({ message: "Cadastro indisponivel.", success: false }),
+  resendClientActivation: async () => { throw new Error("Envio de convite indisponível."); },
   login: async () => null,
-  logout: () => undefined,
+  completeMfa: async () => {
+    throw new Error("Autenticacao indisponivel.");
+  },
+  cancelMfa: () => undefined,
+  logout: async () => undefined,
 });
 
 export const useAuth = () => useContext(AuthContext);
 
-const USERS_STORAGE_KEY = "casa-forte-users-v1";
-
-const DEMO_USERS: PortalUser[] = [
-  {
-    mode: "client",
-    username: "Maria Silva",
-    email: "maria.silva@email.com",
-    password: "CasaForte#2026",
-    clientId: "c1",
-    active: true,
-    createdAt: "2026-01-01T00:00:00.000Z",
-  },
-  {
-    mode: "client",
-    username: "Cliente Teste",
-    email: "cliente.teste@example.com",
-    password: "CasaForte#2026",
-    clientId: "c1",
-    active: true,
-    createdAt: "2026-01-01T00:00:00.000Z",
-  },
-  {
-    mode: "admin",
-    username: "George Lira",
-    email: "george.lira@casaforteturismo.com.br",
-    password: "CasaForte#2026",
-    clientId: "admin-george",
-    active: true,
-    createdAt: "2026-01-01T00:00:00.000Z",
-  },
-  {
-    mode: "seller",
-    username: "Consultor Casa Forte",
-    email: "vendedor@casaforteturismo.com.br",
-    password: "CasaForte#2026",
-    clientId: "seller-casa-forte",
-    active: true,
-    createdAt: "2026-01-01T00:00:00.000Z",
-  },
-];
-
 const normalizeEmail = (email: string) => email.trim().toLowerCase();
-
-const mergeUsers = (storedUsers: PortalUser[]) => {
-  const storedEmails = storedUsers.map((user) => normalizeEmail(user.email));
-  const missingDefaults = DEMO_USERS.filter(
-    (defaultUser) => !storedEmails.includes(normalizeEmail(defaultUser.email))
-  );
-
-  return [...missingDefaults, ...storedUsers];
-};
-
-const loadUsers = () => {
-  if (typeof window === "undefined") {
-    return DEMO_USERS;
-  }
-
-  try {
-    const raw = window.localStorage.getItem(USERS_STORAGE_KEY);
-    const storedUsers = raw ? (JSON.parse(raw) as PortalUser[]) : [];
-
-    return mergeUsers(Array.isArray(storedUsers) ? storedUsers : []);
-  } catch {
-    return DEMO_USERS;
-  }
-};
 
 export default function App() {
   const [auth, setAuth] = useState<AuthState | null>(loadStoredAuthSession);
-  const [users, setUsers] = useState<PortalUser[]>(loadUsers);
 
-  useEffect(() => {
-    const customUsers = users.filter(
-      (user) => !DEMO_USERS.some((demoUser) => normalizeEmail(demoUser.email) === normalizeEmail(user.email))
-    );
-
-    window.localStorage.setItem(USERS_STORAGE_KEY, JSON.stringify(customUsers));
-  }, [users]);
-
-  const createSellerLocal: AuthContextType["createSeller"] = ({ username, email, password }) => {
-    const cleanName = username.trim();
-    const cleanEmail = normalizeEmail(email);
-
-    if (!cleanName || !cleanEmail || !password) {
-      return { message: "Informe nome, e-mail e senha do vendedor.", success: false };
+  const listUsers: AuthContextType["listUsers"] = useCallback(async (role) => {
+    if (!auth?.accessToken || auth.mode !== "admin") {
+      throw new Error("Apenas administradores podem consultar usuários.");
     }
 
-    const emailAlreadyExists = users.some((user) => normalizeEmail(user.email) === cleanEmail);
-
-    if (emailAlreadyExists) {
-      return { message: "Já existe um usuário cadastrado com este e-mail.", success: false };
-    }
-
-    setUsers((currentUsers) => [
-      {
-        mode: "seller",
-        username: cleanName,
-        email: cleanEmail,
-        password,
-        clientId: `seller-${Date.now()}`,
-        active: true,
-        createdAt: new Date().toISOString(),
-      },
-      ...currentUsers,
-    ]);
-
-    return { message: "Vendedor cadastrado com sucesso.", success: true };
-  };
+    const users = await portalApi.listUsers(auth.accessToken, role);
+    return users.map((user) => ({
+      mode: user.mode,
+      username: user.username,
+      email: user.email,
+      clientId: user.clientId,
+      active: user.active,
+      passwordSetupRequired: user.passwordSetupRequired ?? false,
+      createdAt: user.createdAt,
+    }));
+  }, [auth?.accessToken, auth?.mode]);
 
   const createSeller: AuthContextType["createSeller"] = async ({ username, email, password }) => {
     if (!auth?.accessToken || auth.mode !== "admin") {
-      return createSellerLocal({ username, email, password });
+      return { message: "Apenas administradores podem cadastrar vendedores.", success: false };
     }
 
     const cleanName = username.trim();
@@ -175,33 +100,16 @@ export default function App() {
       return { message: "Informe nome, e-mail e senha do vendedor.", success: false };
     }
 
-    const emailAlreadyExists = users.some((user) => normalizeEmail(user.email) === cleanEmail);
-
-    if (emailAlreadyExists) {
-      return { message: "Ja existe um usuario cadastrado com este e-mail.", success: false };
-    }
-
     try {
-      const remoteUser = await portalApi.createUser(auth.accessToken, {
+      await portalApi.createUser(auth.accessToken, {
         name: cleanName,
         email: cleanEmail,
         password,
         role: "SELLER",
       });
-      const nextUser: PortalUser = {
-        mode: "seller",
-        username: remoteUser.username,
-        email: remoteUser.email,
-        password,
-        clientId: remoteUser.clientId,
-        active: remoteUser.active,
-        createdAt: remoteUser.createdAt,
-      };
-
-      setUsers((currentUsers) => [nextUser, ...currentUsers]);
 
       return {
-        message: "Vendedor criado no servidor local. Ele ja pode entrar no web e no mobile.",
+        message: "Vendedor cadastrado com sucesso.",
         success: true,
       };
     } catch (caughtError) {
@@ -215,45 +123,36 @@ export default function App() {
     }
   };
 
-  const createClient: AuthContextType["createClient"] = async ({ name, email, password, phone }) => {
+  const createClient: AuthContextType["createClient"] = async ({ name, email }) => {
+    if (!auth?.accessToken || auth.mode !== "admin") {
+      return { message: "Apenas administradores podem cadastrar clientes.", success: false };
+    }
+
     const cleanName = name.trim();
     const cleanEmail = normalizeEmail(email);
 
-    if (!cleanName || !cleanEmail || !password) {
-      return { message: "Informe nome, e-mail e senha do cliente.", success: false };
-    }
-
-    if (!auth?.accessToken || auth.mode !== "admin") {
-      return {
-        message: "Cliente cadastrado localmente.",
-        success: true,
-        client: {
-          clientId: `local-client-${Date.now()}`,
-          name: cleanName,
-          email: cleanEmail,
-          phone: phone?.trim() || "-",
-          tripsCount: 0,
-        },
-      };
+    if (!cleanName || !cleanEmail) {
+      return { message: "Informe nome e e-mail do cliente.", success: false };
     }
 
     try {
       const remoteUser = await portalApi.createUser(auth.accessToken, {
         name: cleanName,
         email: cleanEmail,
-        password,
         role: "CLIENT",
       });
 
       return {
-        message: "Cliente criado no servidor local. Ele ja pode entrar no app mobile.",
+        message: "Cliente cadastrado. Enviamos um e-mail para ele definir a própria senha.",
         success: true,
         client: {
           clientId: remoteUser.clientId,
           name: remoteUser.username,
           email: remoteUser.email,
-          phone: phone?.trim() || "-",
+          phone: "",
           tripsCount: 0,
+          active: remoteUser.active,
+          passwordSetupRequired: remoteUser.passwordSetupRequired ?? false,
         },
       };
     } catch (caughtError) {
@@ -265,48 +164,53 @@ export default function App() {
     }
   };
 
+  const resendClientActivation = async (clientId: string) => {
+    if (!auth?.accessToken || auth.mode !== "admin") {
+      throw new Error("Apenas administradores podem reenviar convites.");
+    }
+    await portalApi.resendActivationEmail(auth.accessToken, clientId);
+  };
+
   const login = async (email: string, password: string) => {
     try {
-      const remoteSession = await signInWithCognito(email, password);
-      saveAuthSession(remoteSession);
-      setAuth(remoteSession);
-      return remoteSession;
+      const result = await signInWithCognito(email, password);
+
+      if (result.kind === "authenticated") {
+        saveAuthSession(result.session);
+        setAuth(result.session);
+      }
+
+      return result;
     } catch {
       clearAuthSession();
+      cancelMfaChallenge();
+      return null;
     }
+  };
 
-    const normalizedEmail = normalizeEmail(email);
-    const user = users.find(
-      (candidate) =>
-        candidate.active !== false &&
-        normalizeEmail(candidate.email) === normalizedEmail &&
-        candidate.password === password
-    );
-
-    if (!user) return null;
-
-    const session: AuthState = {
-      mode: user.mode,
-      username: user.username,
-      email: user.email,
-      clientId: user.clientId,
-    };
-
-    clearAuthSession();
+  const completeMfa = async (code: string) => {
+    const session = await completeMfaChallenge(code);
+    saveAuthSession(session);
     setAuth(session);
     return session;
   };
 
-  const logout = () => {
+  const cancelMfa = () => cancelMfaChallenge();
+
+  const logout = async () => {
+    const accessToken = auth?.accessToken;
     clearAuthSession();
+    cancelMfaChallenge();
     setAuth(null);
+    await revokeLocalSession(accessToken);
   };
 
   return (
-    <AuthContext.Provider value={{ auth, users, createSeller, createClient, login, logout }}>
+    <AuthContext.Provider value={{ auth, listUsers, createSeller, createClient, resendClientActivation, login, completeMfa, cancelMfa, logout }}>
       <PortalDataProvider auth={auth}>
         <Routes>
           <Route path="/login" element={<LoginPage />} />
+          <Route path="/activate-account" element={<ActivateAccountPage />} />
 
           {/* Client portal */}
           <Route
@@ -331,8 +235,10 @@ export default function App() {
           <Route
             path="/admin"
             element={
-              auth && auth.mode !== "client" ? (
+              auth?.mode === "admin" || auth?.mode === "seller" ? (
                 <AdminLayout />
+              ) : auth?.mode === "client" ? (
+                <Navigate to="/client" replace />
               ) : (
                 <Navigate to="/login" replace />
               )
@@ -340,7 +246,12 @@ export default function App() {
           >
             <Route index element={<AdminDashboard />} />
             <Route path="trips" element={<AdminTrips />} />
-            <Route path="clients" element={<AdminClients />} />
+            <Route
+              path="clients"
+              element={
+                auth?.mode === "admin" ? <AdminClients /> : <Navigate to="/admin" replace />
+              }
+            />
             <Route
               path="sellers"
               element={
@@ -351,7 +262,12 @@ export default function App() {
                 )
               }
             />
-            <Route path="settings" element={<AdminSettings />} />
+            <Route
+              path="settings"
+              element={
+                auth?.mode === "admin" ? <AdminSettings /> : <Navigate to="/admin" replace />
+              }
+            />
           </Route>
 
           {/* Root redirect */}

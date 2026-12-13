@@ -35,7 +35,7 @@ export default function ClientTrips() {
     activeFilter === "ALL" ? trips : trips.filter((trip) => trip.status === activeFilter);
 
   return (
-    <div className="w-full px-4 py-6 pb-24 lg:px-8 lg:py-8 xl:px-10 2xl:px-12">
+    <div className="w-full px-4 py-6 lg:px-8 lg:py-8 xl:px-10 2xl:px-12">
       <div className="mb-6 flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
         <div>
           <p className="text-xs font-extrabold uppercase tracking-wide text-muted">Minha agenda</p>

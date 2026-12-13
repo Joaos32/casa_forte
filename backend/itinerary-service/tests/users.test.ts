@@ -10,7 +10,10 @@ const mocks = vi.hoisted(() => {
 
   return {
     authenticate: vi.fn(),
-    cognitoSend: vi.fn()
+    cognitoSend: vi.fn(),
+    dynamoSend: vi.fn(),
+    sendActivationEmail: vi.fn(),
+    assertActivationEmailConfigured: vi.fn()
   };
 });
 
@@ -24,15 +27,21 @@ vi.mock("../src/data/cognito.js", () => ({
     send: mocks.cognitoSend
   }
 }));
+vi.mock("../src/data/dynamo.js", () => ({ dynamo: { send: mocks.dynamoSend } }));
+vi.mock("../src/services/activationEmail.js", () => ({
+  sendActivationEmail: mocks.sendActivationEmail,
+  assertActivationEmailConfigured: mocks.assertActivationEmailConfigured
+}));
 
 const { handler: createUser } = await import("../src/handlers/createUser.js");
+const { handler: listUsers } = await import("../src/handlers/listUsers.js");
 
-const baseEvent = (body: unknown): APIGatewayProxyEventV2 =>
+const baseEvent = (body: unknown, rawQueryString = ""): APIGatewayProxyEventV2 =>
   ({
     version: "2.0",
     routeKey: "POST /users",
     rawPath: "/users",
-    rawQueryString: "",
+    rawQueryString,
     headers: {
       authorization: "Bearer valid-token"
     },
@@ -61,12 +70,32 @@ const baseEvent = (body: unknown): APIGatewayProxyEventV2 =>
 describe("user handlers", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    process.env.CLIENT_ACTIVATION_BASE_URL = "https://portal.example.test";
+    mocks.dynamoSend.mockResolvedValue({});
+    mocks.sendActivationEmail.mockResolvedValue(undefined);
+    mocks.assertActivationEmailConfigured.mockResolvedValue(undefined);
     mocks.authenticate.mockResolvedValue({
       userId: "admin_001",
       roles: ["ADMIN"],
       rawClaims: {}
     });
     mocks.cognitoSend.mockImplementation(async (command: { constructor: { name: string } }) => {
+      if (command.constructor.name === "ListUsersInGroupCommand") {
+        return {
+          Users: [{
+            Username: "cliente@example.com",
+            Enabled: true,
+            UserCreateDate: new Date("2026-06-04T12:00:00.000Z"),
+            Attributes: [
+              { Name: "sub", Value: "cognito-client-001" },
+              { Name: "email", Value: "cliente@example.com" },
+              { Name: "name", Value: "Cliente App" }
+            ]
+          }],
+          NextToken: "opaque-cognito-page-token"
+        };
+      }
+
       if (command.constructor.name === "AdminCreateUserCommand") {
         return {
           User: {
@@ -91,12 +120,11 @@ describe("user handlers", () => {
     });
   });
 
-  it("creates a Cognito client user for mobile sign-in", async () => {
+  it("invites a Cognito client without an administrator-defined password", async () => {
     const response = await createUser(
       baseEvent({
         name: "Cliente App",
         email: "cliente@example.com",
-        password: "CasaForte#2026",
         role: "CLIENT"
       })
     );
@@ -122,7 +150,12 @@ describe("user handlers", () => {
       })
     );
     expect(createCall?.[0].input.MessageAction).toBe("SUPPRESS");
-    expect(passwordCall?.[0].input.Permanent).toBe(true);
+    expect(passwordCall).toBeUndefined();
+    expect(createCall?.[0].input.UserAttributes).toContainEqual({ Name: "email_verified", Value: "false" });
+    expect(body.data.invitationSent).toBe(true);
+    expect(body.data.user.passwordSetupRequired).toBe(true);
+    expect(mocks.sendActivationEmail).toHaveBeenCalledOnce();
+    expect(JSON.stringify(body)).not.toContain("#token=");
     expect(groupCall?.[0].input.GroupName).toBe("CLIENT");
   });
 
@@ -137,7 +170,7 @@ describe("user handlers", () => {
       baseEvent({
         name: "Cliente App",
         email: "cliente@example.com",
-        password: "CasaForte#2026",
+        password: "BackendFixture#2026",
         role: "CLIENT"
       })
     );
@@ -145,6 +178,73 @@ describe("user handlers", () => {
 
     expect(response.statusCode).toBe(403);
     expect(body.error.message).toBe("Only administrators can create users");
+    expect(mocks.cognitoSend).not.toHaveBeenCalled();
+  });
+
+  it("lists only the requested Cognito group with a role-scoped opaque cursor", async () => {
+    const response = await listUsers(baseEvent(undefined, "role=CLIENT&limit=10"));
+    const body = JSON.parse(response.body ?? "{}");
+    const [command] = mocks.cognitoSend.mock.calls[0] ?? [];
+
+    expect(response.statusCode).toBe(200);
+    expect(command.constructor.name).toBe("ListUsersInGroupCommand");
+    expect(command.input).toMatchObject({
+      UserPoolId: "us-east-1_testpool",
+      GroupName: "CLIENT",
+      Limit: 10
+    });
+    expect(body.data.users).toEqual([{
+      userId: "cognito-client-001",
+      clientId: "cognito-client-001",
+      username: "Cliente App",
+      email: "cliente@example.com",
+      role: "CLIENT",
+      mode: "client",
+      active: true,
+      passwordSetupRequired: false,
+      createdAt: "2026-06-04T12:00:00.000Z"
+    }]);
+    expect(Object.keys(body.data.users[0])).not.toContain("passwordHash");
+    expect(Object.keys(body.data.users[0])).not.toContain("activationTokenHash");
+    expect(JSON.parse(Buffer.from(body.data.nextToken, "base64url").toString("utf8"))).toEqual({
+      version: 1,
+      provider: "cognito",
+      role: "CLIENT",
+      token: "opaque-cognito-page-token"
+    });
+  });
+
+  it("uses the supplied Cognito page cursor and rejects invalid query values", async () => {
+    const cursor = Buffer.from(JSON.stringify({
+      version: 1,
+      provider: "cognito",
+      role: "SELLER",
+      token: "opaque-previous-page"
+    })).toString("base64url");
+    const response = await listUsers(baseEvent(undefined, `role=SELLER&nextToken=${cursor}`));
+    const [command] = mocks.cognitoSend.mock.calls[0] ?? [];
+
+    expect(response.statusCode).toBe(200);
+    expect(command.input).toMatchObject({ GroupName: "SELLER", NextToken: "opaque-previous-page" });
+
+    vi.clearAllMocks();
+    mocks.authenticate.mockResolvedValue({ userId: "admin_001", roles: ["ADMIN"], rawClaims: {} });
+    const invalidRole = await listUsers(baseEvent(undefined, "role=ADMIN"));
+    const invalidCursor = await listUsers(baseEvent(undefined, "role=CLIENT&nextToken=not-a-cursor"));
+
+    expect(invalidRole.statusCode).toBe(400);
+    expect(invalidCursor.statusCode).toBe(400);
+    expect(mocks.cognitoSend).not.toHaveBeenCalled();
+  });
+
+  it("blocks non-admin users from listing Cognito users", async () => {
+    mocks.authenticate.mockResolvedValue({ userId: "seller_001", roles: ["SELLER"], rawClaims: {} });
+
+    const response = await listUsers(baseEvent(undefined, "role=CLIENT"));
+    const body = JSON.parse(response.body ?? "{}");
+
+    expect(response.statusCode).toBe(403);
+    expect(body.error.message).toBe("Only administrators can list users");
     expect(mocks.cognitoSend).not.toHaveBeenCalled();
   });
 });

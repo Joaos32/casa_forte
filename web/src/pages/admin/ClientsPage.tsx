@@ -1,9 +1,8 @@
-import { useState } from "react";
+import { type FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { Mail, MapPin, Phone, Plus, Search } from "lucide-react";
+import { Mail, MapPin, Plus, Search } from "lucide-react";
 import type { Client } from "../../types";
 import {
-  MOCK_CLIENTS,
   formatDate,
   getStatusColors,
   getStatusLabel,
@@ -11,31 +10,70 @@ import {
 import { openClientContact } from "../../utils/browserActions";
 import { usePortalData } from "../../data/PortalDataContext";
 import { useAuth } from "../../App";
+import { clientActivationContract } from "../../services/generated/clientActivation";
 
 type ClientFormState = {
   name: string;
   email: string;
-  password: string;
-  phone: string;
 };
 
 const emptyClientForm: ClientFormState = {
   name: "",
   email: "",
-  password: "",
-  phone: "",
 };
 
 export default function AdminClients() {
   const navigate = useNavigate();
-  const { createClient } = useAuth();
+  const { createClient, listUsers, resendClientActivation } = useAuth();
   const { trips: portalTrips } = usePortalData();
-  const [clients, setClients] = useState<Client[]>(MOCK_CLIENTS);
+  const [clients, setClients] = useState<Client[]>([]);
+  const [isLoading, setIsLoading] = useState(true);
+  const [loadError, setLoadError] = useState("");
   const [search, setSearch] = useState("");
   const [isFormOpen, setIsFormOpen] = useState(false);
   const [form, setForm] = useState<ClientFormState>(emptyClientForm);
   const [feedback, setFeedback] = useState<{ message: string; success: boolean } | null>(null);
   const [isSaving, setIsSaving] = useState(false);
+  const [formError, setFormError] = useState("");
+  const [sendingClientId, setSendingClientId] = useState<string | null>(null);
+  const formRef = useRef<HTMLFormElement>(null);
+
+  useEffect(() => {
+    if (!isFormOpen) return;
+    const previousFocus = document.activeElement;
+    formRef.current?.querySelector<HTMLInputElement>("input")?.focus();
+    return () => { if (previousFocus instanceof HTMLElement) previousFocus.focus(); };
+  }, [isFormOpen]);
+
+  const refreshClients = useCallback(async () => {
+    setIsLoading(true);
+    setLoadError("");
+
+    try {
+      const users = await listUsers("CLIENT");
+      setClients(users.map((user) => ({
+        clientId: user.clientId,
+        name: user.username,
+        email: user.email,
+        phone: "",
+        tripsCount: 0,
+        active: user.active,
+        passwordSetupRequired: user.passwordSetupRequired ?? false,
+      })));
+    } catch (caughtError) {
+      setLoadError(
+        caughtError instanceof Error
+          ? caughtError.message
+          : "Não foi possível carregar os clientes."
+      );
+    } finally {
+      setIsLoading(false);
+    }
+  }, [listUsers]);
+
+  useEffect(() => {
+    void refreshClients();
+  }, [refreshClients]);
 
   const filtered = clients.filter(
     (client) =>
@@ -44,29 +82,52 @@ export default function AdminClients() {
       client.email.toLowerCase().includes(search.toLowerCase())
   );
 
-  const saveClient = async () => {
+  const saveClient = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (isSaving) return;
     const name = form.name.trim();
     const email = form.email.trim();
-    const password = form.password;
-    const phone = form.phone.trim();
-
-    if (!name || !email || !password) {
-      window.alert("Informe nome, e-mail e senha para cadastrar o cliente.");
+    if (!name || !email) {
+      setFormError("Informe nome e e-mail para cadastrar o cliente.");
       return;
     }
 
     setIsSaving(true);
-    const result = await createClient({ name, email, password, phone });
-    setIsSaving(false);
-    setFeedback(result);
+    setFormError("");
+    try {
+      const result = await createClient({ name, email });
 
-    if (!result.success || !result.client) {
-      return;
+      if (!result.success || !result.client) {
+        setFormError(result.message);
+        return;
+      }
+
+      setFeedback(result);
+      setClients((currentClients) => [
+        result.client!,
+        ...currentClients.filter((client) => client.clientId !== result.client!.clientId),
+      ]);
+      setForm(emptyClientForm);
+      setIsFormOpen(false);
+    } catch {
+      setFormError("Não foi possível cadastrar o cliente. Tente novamente.");
+    } finally {
+      setIsSaving(false);
     }
+  };
 
-    setClients((currentClients) => [result.client as Client, ...currentClients]);
-    setForm(emptyClientForm);
-    setIsFormOpen(false);
+  const resendInvitation = async (client: Client) => {
+    if (sendingClientId) return;
+    setSendingClientId(client.clientId);
+    setFeedback(null);
+    try {
+      await resendClientActivation(client.clientId);
+      setFeedback({ success: true, message: `Convite reenviado para ${client.email}. O cliente poderá definir a própria senha.` });
+    } catch (caughtError) {
+      setFeedback({ success: false, message: caughtError instanceof Error ? caughtError.message : "Não foi possível reenviar o convite." });
+    } finally {
+      setSendingClientId(null);
+    }
   };
 
   return (
@@ -80,7 +141,7 @@ export default function AdminClients() {
         </div>
         <button
           className="btn-primary flex items-center gap-2 whitespace-nowrap"
-          onClick={() => setIsFormOpen(true)}
+          onClick={() => { setFormError(""); setIsFormOpen(true); }}
         >
           <Plus className="h-4 w-4" />
           Novo cliente
@@ -100,6 +161,7 @@ export default function AdminClients() {
 
       {feedback ? (
         <div
+          role={feedback.success ? "status" : "alert"}
           className={`mb-5 rounded-2xl border px-4 py-3 text-sm font-extrabold ${
             feedback.success
               ? "border-success/20 bg-success/10 text-pine"
@@ -110,6 +172,16 @@ export default function AdminClients() {
         </div>
       ) : null}
 
+      {loadError ? (
+        <div className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-burgundy/20 bg-burgundy/5 px-4 py-3 text-sm font-bold text-burgundy" role="alert">
+          <span>{loadError}</span>
+          <button className="btn-secondary py-2 text-xs" onClick={() => void refreshClients()}>
+            Tentar novamente
+          </button>
+        </div>
+      ) : null}
+
+      {!isLoading && !loadError && clients.length > 0 ? (
       <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
         {filtered.map((client) => {
           const trips = portalTrips.filter((trip) => trip.clientId === client.clientId);
@@ -139,13 +211,12 @@ export default function AdminClients() {
                   <Mail className="h-3.5 w-3.5 flex-shrink-0 text-muted" />
                   <p className="truncate text-xs font-semibold text-muted">{client.email}</p>
                 </div>
-                <div className="flex items-center gap-2">
-                  <Phone className="h-3.5 w-3.5 flex-shrink-0 text-muted" />
-                  <p className="text-xs font-semibold text-muted">{client.phone}</p>
-                </div>
                 <p className="truncate text-[10px] font-bold uppercase tracking-wide text-muted">
                   ID: {client.clientId}
                 </p>
+                {client.passwordSetupRequired ? (
+                  <p className="text-xs font-bold text-burgundy">Aguardando definição de senha</p>
+                ) : null}
                 {client.lastTripDate ? (
                   <div className="flex items-center gap-2">
                     <MapPin className="h-3.5 w-3.5 flex-shrink-0 text-muted" />
@@ -187,77 +258,111 @@ export default function AdminClients() {
                   Contato
                 </button>
               </div>
+              {client.passwordSetupRequired && client.active !== false ? (
+                <button
+                  className="btn-secondary mt-3 w-full py-2 text-xs disabled:cursor-wait disabled:opacity-70"
+                  disabled={sendingClientId !== null}
+                  onClick={() => void resendInvitation(client)}
+                >
+                  {sendingClientId === client.clientId ? "Enviando convite..." : "Reenviar e-mail de ativação"}
+                </button>
+              ) : null}
             </div>
           );
         })}
       </div>
+      ) : null}
 
-      {filtered.length === 0 ? (
+      {isLoading ? (
+        <div className="card py-12 text-center text-sm font-semibold text-muted" role="status">
+          Carregando clientes...
+        </div>
+      ) : null}
+
+      {!isLoading && !loadError && clients.length === 0 ? (
+        <div className="card py-12 text-center text-sm font-semibold text-muted">
+          Nenhum cliente cadastrado. Cadastre o primeiro cliente para vinculá-lo a uma viagem.
+        </div>
+      ) : null}
+
+      {!isLoading && !loadError && clients.length > 0 && filtered.length === 0 ? (
         <div className="card py-12 text-center text-sm font-semibold text-muted">
           Nenhum cliente encontrado.
         </div>
       ) : null}
 
       {isFormOpen ? (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-ink/45 p-4 backdrop-blur-sm">
-          <div className="w-full max-w-md rounded-2xl bg-porcelain p-5 shadow-hero">
-            <h2 className="text-lg font-extrabold text-ink">Novo cliente</h2>
+        <div className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-ink/45 p-4 backdrop-blur-sm">
+          <form
+            aria-describedby="new-client-description"
+            aria-labelledby="new-client-title"
+            aria-modal="true"
+            className="max-h-[calc(100vh-2rem)] supports-[height:100dvh]:max-h-[calc(100dvh-2rem)] w-full max-w-md overflow-y-auto overscroll-contain rounded-2xl bg-porcelain p-5 shadow-hero"
+            onKeyDown={(event) => {
+              if (event.key === "Escape" && !isSaving) setIsFormOpen(false);
+              if (event.key !== "Tab") return;
+              const controls = formRef.current?.querySelectorAll<HTMLElement>("input:not(:disabled), button:not(:disabled)");
+              if (!controls?.length) return;
+              const first = controls[0];
+              const last = controls[controls.length - 1];
+              if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
+              else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+            }}
+            onSubmit={(event) => void saveClient(event)}
+            ref={formRef}
+            role="dialog"
+          >
+            <h2 className="text-lg font-extrabold text-ink" id="new-client-title">Novo cliente</h2>
             <p className="mt-1 text-xs font-semibold text-muted">
-              Cadastro local para demonstração do fluxo.
+              O cliente verá apenas as próprias viagens e documentos no portal.
+            </p>
+            <p className="mt-2 text-xs font-semibold leading-5 text-muted" id="new-client-description">
+              Ele receberá um e-mail para definir a própria senha e acessar o app ou o portal.
             </p>
 
             <div className="mt-4 space-y-3">
               <label className="block">
                 <span className="label-row">Nome</span>
                 <input
+                  autoComplete="name"
                   className="mt-1 w-full rounded-xl border border-line bg-white px-3 py-2 text-sm font-semibold text-ink outline-none focus:border-burgundy/40"
                   onChange={(event) => setForm((current) => ({ ...current, name: event.target.value }))}
+                  required
+                  maxLength={clientActivationContract.InviteClientInput.properties.name.maxLength}
                   value={form.name}
                 />
               </label>
               <label className="block">
                 <span className="label-row">E-mail</span>
                 <input
+                  autoComplete="email"
                   className="mt-1 w-full rounded-xl border border-line bg-white px-3 py-2 text-sm font-semibold text-ink outline-none focus:border-burgundy/40"
                   onChange={(event) => setForm((current) => ({ ...current, email: event.target.value }))}
                   type="email"
+                  required
+                  maxLength={clientActivationContract.InviteClientInput.properties.email.maxLength}
                   value={form.email}
-                />
-              </label>
-              <label className="block">
-                <span className="label-row">Telefone</span>
-                <input
-                  className="mt-1 w-full rounded-xl border border-line bg-white px-3 py-2 text-sm font-semibold text-ink outline-none focus:border-burgundy/40"
-                  onChange={(event) => setForm((current) => ({ ...current, phone: event.target.value }))}
-                  value={form.phone}
-                />
-              </label>
-              <label className="block">
-                <span className="label-row">Senha de acesso</span>
-                <input
-                  className="mt-1 w-full rounded-xl border border-line bg-white px-3 py-2 text-sm font-semibold text-ink outline-none focus:border-burgundy/40"
-                  onChange={(event) =>
-                    setForm((current) => ({ ...current, password: event.target.value }))
-                  }
-                  type="password"
-                  value={form.password}
                 />
               </label>
             </div>
 
+            {formError ? (
+              <p className="mt-4 rounded-xl border border-burgundy/20 bg-burgundy/5 px-3 py-2 text-xs font-bold leading-5 text-burgundy" role="alert">{formError}</p>
+            ) : null}
+
             <div className="mt-5 flex justify-end gap-2">
-              <button className="btn-secondary" onClick={() => setIsFormOpen(false)}>
+              <button className="btn-secondary disabled:opacity-70" disabled={isSaving} onClick={() => setIsFormOpen(false)} type="button">
                 Cancelar
               </button>
               <button
                 className="btn-primary disabled:cursor-wait disabled:opacity-70"
                 disabled={isSaving}
-                onClick={saveClient}
+                type="submit"
               >
-                {isSaving ? "Salvando..." : "Salvar"}
+                {isSaving ? "Enviando convite..." : "Cadastrar e enviar convite"}
               </button>
             </div>
-          </div>
+          </form>
         </div>
       ) : null}
     </div>

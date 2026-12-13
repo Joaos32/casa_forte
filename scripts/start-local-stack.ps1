@@ -18,6 +18,10 @@ if (-not $env:LOCAL_API_PORT) {
   $env:LOCAL_API_PORT = "3333"
 }
 
+if (-not $env:LOCAL_API_HOST) {
+  $env:LOCAL_API_HOST = "127.0.0.1"
+}
+
 if (-not $env:LOCAL_DATA_DIR) {
   $env:LOCAL_DATA_DIR = $dataDir
 }
@@ -27,5 +31,5 @@ if (-not $env:LOCAL_WEB_DIR) {
 }
 
 Write-Host "Starting Casa Forte local stack on port $env:LOCAL_API_PORT..."
-node dist/local-server.js
+node --env-file-if-exists=.env dist/local-server.js
 Pop-Location

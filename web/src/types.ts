@@ -6,12 +6,34 @@ export type TripStatus =
   | "CANCELLED"
   | "BLOCKED";
 
+export type TouristDestination = {
+  destinationId: string;
+  name: string;
+  address: string;
+  latitude?: number;
+  longitude?: number;
+};
+
+export type FlightSegment = {
+  airline?: string;
+  flightNumber?: string;
+  origin?: string;
+  destination?: string;
+  departureDate?: string;
+  departureTime?: string;
+  arrivalDate?: string;
+  arrivalTime?: string;
+  departureTerminal?: string;
+  arrivalTerminal?: string;
+};
+
 export type Trip = {
   tripId: string;
   title: string;
   destination: string;
   imageKey: string;
   destinationImageKey?: string;
+  touristDestinations?: TouristDestination[];
   imageUrl?: string;
   airportName?: string;
   airline?: string;
@@ -21,11 +43,35 @@ export type Trip = {
   seat?: string;
   boardingGate?: string;
   flightStatus?: string;
+  flightLocator?: string;
+  flightSegments?: FlightSegment[];
+  carryOnBaggage?: string;
+  checkedBaggage?: string;
   hotelName?: string;
+  hotelAddress?: string;
+  hotelPhone?: string;
+  hotelReservationCode?: string;
+  hotelRoomType?: string;
+  hotelRoomCount?: string;
   roomNumber?: string;
   floor?: string;
   checkInDate?: string;
+  checkInTime?: string;
   checkOutDate?: string;
+  checkOutTime?: string;
+  insuranceProvider?: string;
+  insurancePlan?: string;
+  insuranceStartDate?: string;
+  insuranceEndDate?: string;
+  insuranceEmergencyPhone?: string;
+  insuranceCoverageSummary?: string;
+  transferProvider?: string;
+  transferDate?: string;
+  transferTime?: string;
+  transferPickupLocation?: string;
+  transferDropoffLocation?: string;
+  transferContact?: string;
+  transferReference?: string;
   startDate: string;
   endDate: string;
   status: TripStatus;
@@ -35,6 +81,47 @@ export type Trip = {
   createdAt?: string;
   updatedAt?: string;
 };
+
+export type ExtractableTravelDocumentType = "FLIGHT" | "HOTEL" | "TRANSFER" | "INSURANCE";
+
+export type TripTravelDetails = Partial<Pick<Trip,
+  | "airportName"
+  | "airline"
+  | "flightNumber"
+  | "boardingDate"
+  | "boardingTime"
+  | "seat"
+  | "boardingGate"
+  | "flightStatus"
+  | "flightLocator"
+  | "carryOnBaggage"
+  | "checkedBaggage"
+  | "hotelName"
+  | "hotelAddress"
+  | "hotelPhone"
+  | "hotelReservationCode"
+  | "hotelRoomType"
+  | "hotelRoomCount"
+  | "roomNumber"
+  | "floor"
+  | "checkInDate"
+  | "checkInTime"
+  | "checkOutDate"
+  | "checkOutTime"
+  | "insuranceProvider"
+  | "insurancePlan"
+  | "insuranceStartDate"
+  | "insuranceEndDate"
+  | "insuranceEmergencyPhone"
+  | "insuranceCoverageSummary"
+  | "transferProvider"
+  | "transferDate"
+  | "transferTime"
+  | "transferPickupLocation"
+  | "transferDropoffLocation"
+  | "transferContact"
+  | "transferReference"
+>> & { flightSegments?: FlightSegment[] };
 
 export type TravelDocument = {
   documentId: string;
@@ -96,6 +183,8 @@ export type Client = {
   phone: string;
   tripsCount: number;
   lastTripDate?: string;
+  active?: boolean;
+  passwordSetupRequired?: boolean;
 };
 
 export type AuthMode = "client" | "admin" | "seller";
@@ -112,7 +201,7 @@ export type AuthState = {
 };
 
 export type PortalUser = AuthState & {
-  password: string;
   active?: boolean;
+  passwordSetupRequired?: boolean;
   createdAt?: string;
 };
